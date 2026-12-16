@@ -19,11 +19,14 @@ jobs:
           target: riscv32imac-unknown-none-elf
           components: llvm-tools-preview
 
-      - name: Install QEMU (riscv32)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc
+      - name: Install QEMU and source metric tool
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc cloc
 
       - name: Build release (com feature trace, padrão da demo)
         run: cargo build --release
+
+      - name: Verificar orçamento de SLOC e ELF
+        run: bash scripts/check-kernel-budget.sh
 
       - name: Build release (producao, sem trace)
         run: cargo build --release --no-default-features

@@ -7,7 +7,7 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 | Item | Valor |
 |---|---|
 | Versão | 0.3.0 (Cargo.toml) |
-| Núcleo efetivo | **503 linhas** (sem comentários nem branco) |
+| Núcleo efetivo | **503 linhas** no baseline v0.3 (contagem histórica, pré-separação de plataforma) |
 | `src/arch/mod.rs` | 65 efetivas |
 | `src/arch/riscv32.rs` | 170 efetivas |
 | `src/kernel/mod.rs` | 268 efetivas |
@@ -71,6 +71,10 @@ cargo build --release --no-default-features
 3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz exatamente 20 `user_ecall` + 1 `fault_load` + 1 `m_timer` async; zero `illegal_instruction`; zero IRQ em loop.
 4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `wait_irq(39)` → `ST_BAD`; `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`.
 
-## Teto do núcleo
+## Métricas e limites (não misturar)
 
-O núcleo (arch + kernel) deve ficar em **≤ ~950 linhas efetivas até o Estágio 2**. Baseline v0.3: 503 efetivas. Isso deixa ~447 linhas de folga para drivers de bloco/rede, FS shim e servidor de tarefas antes de precisar refatorar a contagem.
+- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **950 SLOC** até o Estágio 2. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
+- **ELF release:** tamanho do arquivo em bytes, medido separadamente com `stat`; limite atual: **950 KiB**. O teto de **1150 KiB** do parecer aplica-se ao Estágio 3, não é uma contagem de linhas.
+- **RAM/link:** os limites de regiões continuam sendo os `ASSERT`s de `memory.x` (janela M-mode e páginas de tarefa); eles não são substituídos pelos limites de SLOC ou ELF.
+
+O gate de CI em `scripts/check-kernel-budget.sh` mede SLOC e bytes em verificações distintas. Se um orçamento futuro mudar, atualize o script e este documento juntos, explicando a decisão.

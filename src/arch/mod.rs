@@ -117,20 +117,12 @@ pub trait Architecture {
     /// a tabela de posse nesse caso.
     fn set_ipc_block_owner(block_id: usize, owner: Option<usize>) -> bool;
 
-    /// Desarma/mascara a fonte da interrupção NO HARDWARE antes de acordar
-    /// o driver (anti-tempestade de IRQs).
-    fn ack_and_mask_irq(irq_id: u8);
-
     /// `wfi` em M-mode (o scheduler dorme aqui quando não há tarefa pronta).
     fn wait_for_interrupt();
 
     /// Há interrupção pendente e habilitada? (`mip & mie`; o kernel roda
     /// com MIE=0 e faz poll, então IRQ nunca pega código Rust de surpresa.)
     fn pending_irq() -> Option<u8>;
-
-    /// Desliga a plataforma: `ok=true` => FINISHER_PASS (exit 0),
-    /// `ok=false` => FINISHER_FAIL (exit != 0, pânico do kernel).
-    fn shutdown(ok: bool) -> !;
 }
 
 pub mod riscv32;

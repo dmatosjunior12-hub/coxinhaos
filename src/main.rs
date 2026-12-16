@@ -218,14 +218,18 @@ pub extern "C" fn coxinha_boot() -> ! {
     kernel::spawn(APP, app_entry as usize, TASK_APP_STACK + PAGE, APP_PMP);
     kernel::spawn(TEST, test_entry as usize, TASK_TEST_STACK + PAGE, TEST_PMP);
     // capacidades: quem pode enviar a quem, quem pode esperar qual IRQ
-    kernel::grant_send(APP, TIMER);
-    kernel::grant_send(APP, UART);
-    kernel::grant_send(TIMER, APP);
-    kernel::grant_send(TIMER, UART);
-    kernel::grant_send(UART, APP);
-    kernel::grant_send(UART, TIMER);
-    kernel::grant_send(UART, TEST);
-    kernel::grant_send(TEST, UART);
+    for (from, to) in [
+        (APP, TIMER),
+        (APP, UART),
+        (TIMER, APP),
+        (TIMER, UART),
+        (UART, APP),
+        (UART, TIMER),
+        (UART, TEST),
+        (TEST, UART),
+    ] {
+        kernel::grant_send(from, to);
+    }
     kernel::grant_irq(TIMER, IRQ_MTI);
     // blocos zero-copy iniciais: app fala com a UART (bloco 0); timer guarda
     // o watchdog no bloco 1 (mantem a posse: a UART so le durante o print);

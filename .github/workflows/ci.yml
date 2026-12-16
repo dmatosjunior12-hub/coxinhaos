@@ -32,5 +32,7 @@ jobs:
         run: |
           timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none \
             -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos \
-            > /tmp/kernel_out.txt 2>&1 || true
-          diff /tmp/kernel_out.txt docs/saida_esperada.txt
+            > /tmp/kernel_out.txt 2> /tmp/kernel_err.txt
+          test -s /tmp/kernel_err.txt && { cat /tmp/kernel_err.txt; exit 1; } || true
+          tr -d '\r' < /tmp/kernel_out.txt > /tmp/kernel_out_lf.txt
+          diff /tmp/kernel_out_lf.txt docs/saida_esperada.txt

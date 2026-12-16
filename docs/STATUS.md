@@ -1,0 +1,76 @@
+# CoxinhaOS — STATUS (baseline v0.3)
+
+Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
+
+## Baseline v0.3 (Estágio 0 — concluído)
+
+| Item | Valor |
+|---|---|
+| Versão | 0.3.0 (Cargo.toml) |
+| Núcleo efetivo | **503 linhas** (sem comentários nem branco) |
+| `src/arch/mod.rs` | 65 efetivas |
+| `src/arch/riscv32.rs` | 170 efetivas |
+| `src/kernel/mod.rs` | 268 efetivas |
+| `src/main.rs` | BSP + demo (4 tarefas U-mode), fora da contagem do núcleo |
+| Syscalls | 1 (`sys_ipc`: SEND / RECV / WAIT_IRQ) |
+| Tarefas U-mode | 4 (timer, uart, app, test) — mesmo ELF, partições separadas |
+| Isolamento | PMP NAPOT, 8 entradas/tarefa, assado em `const fn` |
+| Escalonador | `READY: u8` + `trailing_zeros()` (prioridade = id), O(1) |
+| Clock | tickless, sem contador de ticks; `wfi` em M-mode até `mip & mie != 0` |
+| IPC | zero-copy, `.ipc_pool` = 16 blocos NAPOT de 256 B, posse PMP móvel |
+| Empacotamento | single-ELF particionado via `memory.x` (kernel + `.task_*` + `.ipc_pool`) |
+| Arquitetura alvo | QEMU `virt` RV32 (`riscv32imac-unknown-none-elf`) |
+| Licença | MIT |
+
+## Como rodar
+
+```bash
+# 1. Alvo (uma única vez)
+rustup target add riscv32imac-unknown-none-elf
+
+# 2. Build (demo, com feature trace ligada por padrao)
+cargo build --release
+
+# 3. Execucao via runner do .cargo/config.toml (QEMU)
+cargo run --release
+```
+
+O `cargo run --release` invoca `qemu-system-riscv32 -machine virt -nographic -bios none -kernel <bin>`. A demo termina sozinha em ~1,2 s com `FINISHER_PASS` (exit 0). Saída de referência em `docs/saida_esperada.txt`.
+
+Ou direto no QEMU:
+
+```bash
+qemu-system-riscv32 -machine virt -nographic -bios none \
+    -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos
+```
+
+Build de producao sem o trace de UART em M-mode (feature `trace`, default para a demo):
+
+```bash
+cargo build --release --no-default-features
+```
+
+## Saida de referencia
+
+`docs/saida_esperada.txt` e a saida esperada do QEMU (verificada no CI). Evento -> o que prova:
+
+| Linha de referencia | O que prova |
+|---|---|
+| `boot ok` | `mtvec`/`mie`/`mcounteren` inic., `mtimecmp` desarmado, `mhartid != 0` parqueado |
+| `PREEMPT task 3 ... IRQ 7 (MPP=U)` | preempcao de hardware real do U-mode pelo vetor de trap |
+| `[app] Ola do U-mode! ... bloco zero-copy 0` | mensagem atravessou o `.ipc_pool` sem copia, impressa pela UART em U-mode |
+| `FAULT task 2 mcause=5 ... mtval=0x80000000` | load access por PMP no kernel; fault handler mata so a task 2 |
+| `[test] ... t0 preservado (ok)` | contexto restaurado integralmente apos preempcao |
+| `[timer->uart] watchdog: ... SEGUE VIVO` | isolamento: kernel/timer/uart sobrevivem à falha da task 2 |
+| `ready_bitmap=0 ... shutdown limpo` | repouso detectado, desligamento com `FINISHER_PASS` (exit 0) |
+
+## Gates de verificacao (deve passar antes de avancar de estagio)
+
+1. **Build sem warnings**: `cargo build --release` e `cargo build --release --no-default-features` limpos (zero warnings).
+2. **QEMU determinístico vs referência**: saida idêntica a `docs/saida_esperada.txt` em duas execucoes consecutivas.
+3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz exatamente 20 `user_ecall` + 1 `fault_load` + 1 `m_timer` async; zero `illegal_instruction`; zero IRQ em loop.
+4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `wait_irq(39)` → `ST_BAD`; `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`.
+
+## Teto do núcleo
+
+O núcleo (arch + kernel) deve ficar em **≤ ~950 linhas efetivas até o Estágio 2**. Baseline v0.3: 503 efetivas. Isso deixa ~447 linhas de folga para drivers de bloco/rede, FS shim e servidor de tarefas antes de precisar refatorar a contagem.

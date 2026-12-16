@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable + riscv32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          target: riscv32imac-unknown-none-elf
+          components: llvm-tools-preview
+
+      - name: Install QEMU (riscv32)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc
+
+      - name: Build release (com feature trace, padrão da demo)
+        run: cargo build --release
+
+      - name: Build release (producao, sem trace)
+        run: cargo build --release --no-default-features
+
+      - name: Rodar QEMU e comparar saida com a referência
+        run: |
+          timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none \
+            -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos \
+            > /tmp/kernel_out.txt 2>&1 || true
+          diff /tmp/kernel_out.txt docs/saida_esperada.txt

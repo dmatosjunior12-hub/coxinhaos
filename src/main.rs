@@ -1,0 +1,461 @@
+//! CoxinhaOS — boot estático e demo completa em User Mode (QEMU virt RV32).
+//!
+//! Quatro tarefas U-mode isoladas por PMP, falando só por `sys_ipc` com
+//! capacidades estáticas (`SEND_MASK` / `IRQ_MASK`):
+//!
+//! * **Task 0 (timer)**: driver do CLINT por MMIO direto. Recebe pedidos
+//!   (`a1`: tipo, `a2`: ms), programa `mtimecmp` e espera a IRQ. É o dono
+//!   do IRQ 7 (só ele tem `IRQ_MASK` para MTI).
+//! * **Task 1 (uart)**: driver da UART0 por MMIO direto. Imprime até NUL
+//!   dentro do limite de 256 B do bloco zero-copy (nunca sai do bloco).
+//! * **Task 2 (app)**: pede 400 ms ao timer, escreve a mensagem no bloco 0,
+//!   manda a UART imprimir, arma o watchdog de 800 ms e lê `0x80000000`
+//!   de propósito → PMP fault → fault handler mata só a task 2.
+//! * **Task 3 (test)**: prova viva da correção de preempção. Mantém um
+//!   padrão em `t0` dentro de um loop quente (`la t0` a cada iteração) e o
+//!   confere via asm inline. Um timeslice de 10 ms preempta o loop pelo
+//!   vetor de trap (MTIP em U-mode); se o `t0` do contexto não fosse
+//!   restaurado, o padrão quebraria e a task reportaria FALHA.
+
+#![no_std]
+#![no_main]
+
+use core::ptr::{read_volatile, write_volatile};
+
+mod arch;
+mod kernel;
+
+use arch::riscv32::{Riscv32, IRQ_MTI, MTIME, MTIMECMP, UART0};
+use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
+use kernel::{FLAG_RECV, FLAG_SEND, FLAG_WAIT_IRQ, IPC_BLOCK_SIZE, NO_BLOCK, ST_DEAD};
+
+// ---------------------------------------------------------------------------
+// Fonte única das constantes do alvo (memory.x espelha os ASSERTs abaixo)
+// ---------------------------------------------------------------------------
+
+pub const RAM_BASE: usize = 0x8000_0000;
+pub const TASK_TIMER_TEXT: usize = 0x8001_0000;
+pub const TASK_TIMER_DATA: usize = 0x8001_1000;
+pub const TASK_TIMER_STACK: usize = 0x8001_2000;
+pub const TASK_UART_TEXT: usize = 0x8001_3000;
+pub const TASK_UART_DATA: usize = 0x8001_4000;
+pub const TASK_UART_STACK: usize = 0x8001_5000;
+pub const TASK_APP_TEXT: usize = 0x8001_6000;
+pub const TASK_APP_DATA: usize = 0x8001_7000;
+pub const TASK_APP_STACK: usize = 0x8001_8000;
+pub const TASK_TEST_TEXT: usize = 0x8001_9000;
+pub const TASK_TEST_DATA: usize = 0x8001_A000;
+pub const TASK_TEST_STACK: usize = 0x8001_B000;
+pub const IPC_POOL: usize = 0x8002_0000;
+pub const PAGE: usize = 0x1000;
+
+pub const CLINT: usize = 0x0200_0000;
+pub const TICKS_PER_MS: u32 = 10_000; // timebase 10 MHz do virt
+
+pub const TIMER: usize = 0;
+pub const UART: usize = 1;
+pub const APP: usize = 2;
+pub const TEST: usize = 3;
+
+// protocolo do driver de timer (a1)
+pub const REQ_DELAY: usize = 0;
+pub const REQ_WATCHDOG: usize = 1;
+// ack da UART: a2=ACK_TAG (a1=n bytes) — devolve a posse do bloco ao remetente
+pub const ACK_TAG: usize = 0xDEAD_BEEF;
+
+// ---------------------------------------------------------------------------
+// PMP pré-assado em tempo de compilação (const fn valida NAPOT)
+// ---------------------------------------------------------------------------
+
+const TIMER_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
+    .region(0, TASK_TIMER_TEXT, PAGE, PMP_R | PMP_X)
+    .region(1, TASK_TIMER_DATA, PAGE, PMP_R | PMP_W)
+    .region(2, TASK_TIMER_STACK, PAGE, PMP_R | PMP_W)
+    .region(3, CLINT, 0x10000, PMP_R | PMP_W);
+
+const UART_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
+    .region(0, TASK_UART_TEXT, PAGE, PMP_R | PMP_X)
+    .region(1, TASK_UART_DATA, PAGE, PMP_R | PMP_W)
+    .region(2, TASK_UART_STACK, PAGE, PMP_R | PMP_W)
+    .region(3, UART0, 0x1000, PMP_R | PMP_W);
+
+const APP_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
+    .region(0, TASK_APP_TEXT, PAGE, PMP_R | PMP_X)
+    .region(1, TASK_APP_DATA, PAGE, PMP_R | PMP_W)
+    .region(2, TASK_APP_STACK, PAGE, PMP_R | PMP_W);
+
+const TEST_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
+    .region(0, TASK_TEST_TEXT, PAGE, PMP_R | PMP_X)
+    .region(1, TASK_TEST_DATA, PAGE, PMP_R | PMP_W)
+    .region(2, TASK_TEST_STACK, PAGE, PMP_R | PMP_W);
+
+// ---------------------------------------------------------------------------
+// Console do kernel (M-mode): UART0 polled. Reporta fault, preempção, fim.
+// ---------------------------------------------------------------------------
+
+pub mod console {
+    use core::ptr::{read_volatile, write_volatile};
+    use super::UART0;
+
+    fn putc(c: u8) {
+        unsafe {
+            while read_volatile((UART0 + 5) as *const u8) & 0x20 == 0 {}
+            write_volatile(UART0 as *mut u8, c);
+        }
+    }
+    pub fn puts(s: &[u8]) {
+        for &b in s {
+            putc(b);
+        }
+    }
+    fn dec(v: usize) {
+        if v >= 10 {
+            dec(v / 10);
+        }
+        putc(b'0' + (v % 10) as u8);
+    }
+    fn hex(v: usize) {
+        puts(b"0x");
+        for i in (0..8).rev() {
+            let d = (v >> (i * 4)) & 0xF;
+            putc(if d < 10 { b'0' + d as u8 } else { b'a' + (d - 10) as u8 });
+        }
+    }
+    pub fn boot() {
+        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 4 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
+        puts(b"[coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B\n");
+    }
+    #[cfg(feature = "trace")]
+    pub fn report_preempt(cur: usize, irq: u8) {
+        puts(b"[coxinhaos] PREEMPT task ");
+        dec(cur);
+        puts(b" interrompida em U-mode pela IRQ ");
+        dec(irq as usize);
+        puts(b" (trap de hardware, MPP=U)\n");
+    }
+    /// Motivo legível do fault (o relatório anterior dizia "leitura" sempre).
+    fn fault_kind(cause: usize) {
+        match cause {
+            0 => puts(b"misaligned fetch"),
+            1 => puts(b"fetch access (PMP negou execucao)"),
+            2 => puts(b"illegal instruction"),
+            4 => puts(b"misaligned load"),
+            5 => puts(b"load access (PMP negou leitura)"),
+            6 => puts(b"misaligned store"),
+            7 => puts(b"store access (PMP negou escrita)"),
+            _ => puts(b"excecao"),
+        }
+    }
+    pub fn report_fault(id: usize, cause: usize, tval: usize) {
+        puts(b"\n[coxinhaos] FAULT task ");
+        dec(id);
+        puts(b" mcause=");
+        dec(cause);
+        puts(b" (");
+        fault_kind(cause);
+        puts(b") mtval=");
+        hex(tval);
+        puts(b"\n[coxinhaos] -> task marcada Faulted e fora do ready_bitmap\n");
+        puts(b"[coxinhaos] -> kernel, timer, uart e test SEGUEM VIVOS (isolamento por hardware)\n");
+    }
+    pub fn quiesce(deadlock: bool) {
+        if deadlock {
+            puts(b"\n[coxinhaos] DEADLOCK: nenhuma task pronta, nenhuma IRQ pendente, ninguem em WaitIrq, mas ha task bloqueada esperando reply -> shutdown com exit != 0\n");
+        } else {
+            puts(b"\n[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo\n");
+        }
+    }
+    pub fn fatal(cause: usize, tval: usize) {
+        puts(b"\n[coxinhaos] PANIC: trap nao tratado em M-mode mcause=");
+        dec(cause);
+        puts(b" mtval=");
+        hex(tval);
+        puts(b" -> FINISHER_FAIL (exit != 0)\n");
+    }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    console::fatal(0xDEAD, 0);
+    Riscv32::shutdown(false) // exit != 0: CI enxerga o panico
+}
+
+// ---------------------------------------------------------------------------
+// Entrada: _start (park de hart != 0, zera BSS) -> coxinha_boot -> schedule()
+// ---------------------------------------------------------------------------
+
+core::arch::global_asm!(
+    r#"
+    .section .text.entry, "ax"
+    .balign 4
+    .global _start
+_start:
+    csrr  t0, mhartid
+    beqz  t0, 1f
+0:  wfi                       # hart secundario: parqueia (sem lock, sem corrupcao)
+    j     0b
+1:  la    sp, _kernel_stack_top
+    la    t0, __bss_start
+    la    t1, __bss_end
+2:  bgeu  t0, t1, 3f
+    sw    zero, 0(t0)
+    addi  t0, t0, 4
+    j     2b
+3:  call  coxinha_boot
+4:  j     4b
+"#
+);
+
+#[no_mangle]
+pub extern "C" fn coxinha_boot() -> ! {
+    Riscv32::init_cpu();
+    let timer_entry: extern "C" fn() -> ! = task_timer;
+    let uart_entry: extern "C" fn() -> ! = task_uart;
+    let app_entry: extern "C" fn() -> ! = task_app;
+    let test_entry: extern "C" fn() -> ! = task_test;
+    kernel::spawn(TIMER, timer_entry as usize, TASK_TIMER_STACK + PAGE, TIMER_PMP);
+    kernel::spawn(UART, uart_entry as usize, TASK_UART_STACK + PAGE, UART_PMP);
+    kernel::spawn(APP, app_entry as usize, TASK_APP_STACK + PAGE, APP_PMP);
+    kernel::spawn(TEST, test_entry as usize, TASK_TEST_STACK + PAGE, TEST_PMP);
+    // capacidades: quem pode enviar a quem, quem pode esperar qual IRQ
+    kernel::grant_send(APP, TIMER);
+    kernel::grant_send(APP, UART);
+    kernel::grant_send(TIMER, APP);
+    kernel::grant_send(TIMER, UART);
+    kernel::grant_send(UART, APP);
+    kernel::grant_send(UART, TIMER);
+    kernel::grant_send(UART, TEST);
+    kernel::grant_send(TEST, UART);
+    kernel::grant_irq(TIMER, IRQ_MTI);
+    // blocos zero-copy iniciais: app fala com a UART (bloco 0); timer guarda
+    // o watchdog no bloco 1 (mantem a posse: a UART so le durante o print);
+    // test usa o bloco 2 para o relatorio
+    if !kernel::grant_block(0, APP) || !kernel::grant_block(1, TIMER) || !kernel::grant_block(2, TEST) {
+        console::fatal(0xBAD0, 0);
+        Riscv32::shutdown(false);
+    }
+    console::boot();
+    kernel::schedule()
+}
+
+// ---------------------------------------------------------------------------
+// ABI de usuário: wrappers finos da syscall única (inlined nas tarefas)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+unsafe fn sys_call(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let (r0, r1, r2, r3, r4, r5);
+    core::arch::asm!(
+        "ecall",
+        inout("a0") a0 => r0,
+        inout("a1") a1 => r1,
+        inout("a2") a2 => r2,
+        inout("a3") a3 => r3,
+        inout("a4") a4 => r4,
+        inout("a5") a5 => r5,
+        out("t0") _,
+        options(nostack)
+    );
+    (r0, r1, r2, r3, r4, r5)
+}
+
+/// WAIT_IRQ: bloqueia a tarefa até a IRQ `irq` disparar (o kernel desarma a
+/// fonte no hardware e acorda com a0=status).
+#[inline(always)]
+unsafe fn wait_irq(irq: usize) {
+    let req = (FLAG_WAIT_IRQ << 8) | irq;
+    let _ = sys_call(req, 0, 0, 0, 0, NO_BLOCK as usize);
+}
+
+#[inline(always)]
+unsafe fn uart_putc(c: u8) {
+    while read_volatile((UART0 + 5) as *const u8) & 0x20 == 0 {}
+    write_volatile(UART0 as *mut u8, c);
+}
+
+/// Programa `mtimecmp = mtime + ms`. Ordem do CLINT em RV32: hi=MAX antes do
+/// lo evita match espúrio; relê o lo se o hi virar. N3: `ms` e os ticks sao
+/// u64 (ms * 10 MHz cabe ate ~58 mil anos) — nada trunca, nada satura em 429 s.
+#[inline(always)]
+unsafe fn arm_timer(ms: u64) {
+    let mt = MTIME as *const u32;
+    let cmp = MTIMECMP as *mut u32;
+    let mut hi = read_volatile(mt.add(1));
+    let mut lo = read_volatile(mt);
+    let hi2 = read_volatile(mt.add(1));
+    if hi2 != hi {
+        hi = hi2;
+        lo = read_volatile(mt);
+    }
+    let ticks = ms.wrapping_mul(TICKS_PER_MS as u64); // 64 bits: 1 h = 3.6e10 ticks ok
+    let (nlo, carry) = lo.overflowing_add(ticks as u32);
+    let nhi = hi.wrapping_add((ticks >> 32) as u32).wrapping_add(carry as u32);
+    write_volatile(cmp.add(1), u32::MAX);
+    write_volatile(cmp, nlo);
+    write_volatile(cmp.add(1), nhi);
+}
+
+/// Copia uma string NUL-terminated para o bloco `blk` do pool zero-copy.
+#[inline(always)]
+unsafe fn put_block(blk: usize, src: *const u8) -> usize {
+    let dst = (IPC_POOL + blk * IPC_BLOCK_SIZE) as *mut u8;
+    let mut i = 0;
+    loop {
+        let c = read_volatile(src.add(i));
+        write_volatile(dst.add(i), c);
+        i += 1;
+        if c == 0 || i >= IPC_BLOCK_SIZE {
+            break;
+        }
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Task 0 — Driver de Timer (U-mode, MMIO direto no CLINT)
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_timer.data")]
+static WATCH_TEXT: [u8; 103] = *b"[timer->uart] watchdog: a task 2 morreu no PMP fault e o sistema SEGUE VIVO: timer, uart e kernel ok!\n\0";
+
+#[unsafe(link_section = ".task_timer.text")]
+#[no_mangle]
+pub extern "C" fn task_timer() -> ! {
+    unsafe {
+        put_block(1, WATCH_TEXT.as_ptr()); // bloco 1: texto de watchdog (posse do timer)
+    }
+    loop {
+        // RECV de qualquer um: (a1=tipo, a2=ms); acks da UART vem com a2=ACK_TAG
+        let (r0, kind, ms, _, _, _) =
+            unsafe { sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize) };
+        if ms == ACK_TAG {
+            continue; // so devolucao do bloco 1 pela UART
+        }
+        let sender = r0 >> 8;
+        unsafe { arm_timer(ms as u64) };
+        unsafe { wait_irq(IRQ_MTI as usize) }; // kernel desarma o CLINT antes de acordar
+        // N1: o watchdog NAO e "kind == REQ_WATCHDOG" (isso imprimia sempre).
+        // Sonda o cliente com o reply: so ST_DEAD (task faulted) liga o alarme.
+        let _ = kind;
+        let (st, _, _, _, _, _) =
+            unsafe { sys_call((FLAG_SEND << 8) | sender, 0, 0, 0, 0, NO_BLOCK as usize) };
+        if st & 0xFF == ST_DEAD {
+            // watchdog: manda o bloco 1 p/ UART imprimir (a1=1: reply esperado).
+            // O SEND|RECV ja espera o ack, que devolve o bloco 1 no a5 -> o
+            // timer pode repetir o watchdog quantas vezes quiser (B3).
+            unsafe { sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 1) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 1 — Driver de UART (U-mode, MMIO direto na UART0)
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_uart.text")]
+#[no_mangle]
+pub extern "C" fn task_uart() -> ! {
+    loop {
+        let (r0, _, _, _, _, blk) =
+            unsafe { sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize) };
+        let sender = r0 >> 8;
+        if blk < 16 {
+            let base = (IPC_POOL + blk * IPC_BLOCK_SIZE) as *const u8;
+            let mut n = 0usize;
+            unsafe {
+                // imprime ate NUL; NUNCA passa dos 256 B do bloco (B1: sem DoS)
+                while n < IPC_BLOCK_SIZE {
+                    let c = read_volatile(base.add(n));
+                    if c == 0 {
+                        break;
+                    }
+                    uart_putc(c);
+                    n += 1;
+                }
+            }
+            // ack: a1=n bytes, a2=ACK_TAG, a5=blk devolve a posse do bloco
+            unsafe { sys_call((FLAG_SEND << 8) | sender, n, ACK_TAG, 0, 0, blk) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 — App cliente (U-mode)
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_app.data")]
+static APP_TEXT: [u8; 127] = *b"[app] Ola do U-mode! Dormi 400 ms em tickless (wfi) e esta linha saiu do bloco zero-copy 0 (.ipc_pool, 256 B) direto na UART.\n\0";
+
+#[unsafe(link_section = ".task_app.text")]
+#[no_mangle]
+pub extern "C" fn task_app() -> ! {
+    unsafe {
+        // 1) pede 400 ms ao driver de timer e dorme ate o reply (chamada sincrona)
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | TIMER, REQ_DELAY, 400, 0, 0, NO_BLOCK as usize);
+        // 2) escreve a mensagem no bloco zero-copy 0 (posse inicial do app)
+        put_block(0, APP_TEXT.as_ptr());
+        // 3) manda a UART imprimir; a posse do bloco 0 viaja no SEND (a5=0)
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 0);
+        // 4) arma o watchdog de 800 ms: SEND puro, a5=bloco 1? nao tem posse dele;
+        //    o timer imprime o proprio WATCH_TEXT do bloco 1 quando o cliente morre
+        sys_call((FLAG_SEND << 8) | TIMER, REQ_WATCHDOG, 800, 0, 0, NO_BLOCK as usize);
+        // 5) PROVA DE ISOLAMENTO: leitura de 0x80000000 (RAM do kernel)
+        //    nao casa com nenhum PMP entry da task -> load access fault.
+        let _ = read_volatile(RAM_BASE as *const u32);
+        loop {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — Teste de preempção (U-mode): t0 sobrevive a MTIP no meio do loop
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_test.data")]
+static TEST_OK: [u8; 73] = *b"[test] preempcao de hardware no meio do loop quente: t0 preservado (ok)\n\0";
+#[unsafe(link_section = ".task_test.data")]
+static TEST_FAIL: [u8; 54] = *b"[test] FALHA: t0 foi corrompido durante a preempcao!\n\0";
+
+/// Teste de preempção (A1): um padrão fica em `t0` o tempo todo durante ~700 ms
+/// de loop quente, enquanto `a0` é zerado a cada volta (o bug A1 faria t0 := a0).
+/// O MTIP (400 ms, armado pelo driver de timer) preempta o U-mode pelo vetor de
+/// trap com `t0` vivo; o `_arch_switch_to` restaura o TrapFrame — inclusive t0.
+/// Com o bug A1 (t0 não restaurado), `ok` vira 0 e o relatório muda p/ FALHA.
+#[unsafe(link_section = ".task_test.text")]
+#[no_mangle]
+pub extern "C" fn task_test() -> ! {
+    unsafe {
+        let ok: usize;
+        core::arch::asm!(
+            ".option push",
+            ".option norvc",
+            "li    t0, 0x12345678",        // padrão vivo em t0 durante 700 ms
+            "mv    a0, zero",
+            "csrr  a1, time",              // a1 = t0 inicial (mtime)
+            "2:",
+            "csrr  t2, time",              // loop quente: não toca t0
+            "sub   t3, t2, a1",
+            "li    t4, 7000000",           // 700 ms * 10 MHz
+            "mv    a0, zero",              // a0 volátil: o bug A1 escreveria t0 := a0
+            "bltu  t3, t4, 2b",
+            "li    t3, 0x12345678",
+            "xor   t3, t0, t3",
+            "snez  a2, t3",                // a2 = (t0 != padrão)
+            "xori  a2, a2, 1",             // a2 = 1 se t0 sobreviveu à preempção
+            ".option pop",
+            lateout("a2") ok,
+            out("a0") _, out("a1") _, out("t0") _, out("t2") _, out("t3") _, out("t4") _,
+        );
+        put_block(2, if ok == 1 { TEST_OK.as_ptr() } else { TEST_FAIL.as_ptr() });
+        // a UART imprime e devolve o bloco 2 no ack (a2=ACK_TAG)
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 2);
+        sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        loop {}
+    }
+}

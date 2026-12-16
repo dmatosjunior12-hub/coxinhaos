@@ -1,0 +1,22 @@
+[package]
+name = "coxinhaos"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: microkernel RTOS extremo em Rust no_std (RV32 M-mode + tasks U-mode, PMP NAPOT, 1 syscall)"
+license = "MIT"
+
+[dependencies]
+# zero dependencias: so core::arch::{asm, global_asm}
+
+[features]
+# "trace": imprime a linha PREEMPT via UART polled em CADA trap de IRQ em
+# M-mode (~ms em hardware real; N2). Ligada por padrao para a demo reproduzir
+# saida_esperada.txt; producao: cargo build --release --no-default-features.
+default = ["trace"]
+trace = []
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

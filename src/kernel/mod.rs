@@ -1,0 +1,356 @@
+//! CoxinhaOS — núcleo agnóstico de arquitetura (Rust puro, sem `asm!`, sem `alloc`).
+//!
+//! * **Priority = Task ID**: tarefa `i` tem prioridade `i` (0 = maior). O
+//!   escalonador inteiro é `READY.trailing_zeros()` — sem filas, sem `next`.
+//! * **Stackless**: bloquear = gravar um `Op` (1 byte) no TCB e sair; o
+//!   kernel nunca suspende função no meio.
+//! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ`.
+//! * **Direct Process Switch** só quando nenhuma tarefa de prioridade maior
+//!   está pronta (sem inversão de prioridade): `higher = READY & ((1<<dst)-1)`.
+//! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
+//!   `IRQ_MASK[t]` (quais IRQs `t` pode esperar). Sem máscara → `ST_DENIED`.
+//! * **Caixa de entrada de 1 slot**: cheia → `ST_BUSY` (nada é transferido).
+
+use crate::arch::riscv32::Riscv32;
+use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
+
+pub const MAX_TASKS: usize = 8;
+pub const IPC_BLOCKS: usize = 16;
+pub const IPC_BLOCK_SIZE: usize = 256;
+pub const NO_BLOCK: u8 = 0xFF;
+pub const NO_OWNER: u8 = 0xFF;
+pub const ANY: u8 = 0xFF;
+
+pub const FLAG_SEND: usize = 1;
+pub const FLAG_RECV: usize = 2;
+pub const FLAG_WAIT_IRQ: usize = 4;
+
+pub const ST_OK: usize = 0;
+pub const ST_DEAD: usize = 1;
+pub const ST_BAD: usize = 2;
+pub const ST_BUSY: usize = 3;
+pub const ST_DENIED: usize = 4;
+pub const MBOX_TAG: usize = 0x4D42; // a3 padrao no ack de mailbox cheia
+
+/// Continuação de 1 byte: o que a tarefa está esperando.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Op { None, RecvReply(u8), WaitIrq(u8) }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State { Ready, Blocked, Faulted }
+
+/// TCB. Layout `#[repr(C)]` casado com o asm: `tf` em 0 (mscratch aponta
+/// para cá em U-mode) e `arch` em 132 (`pmpaddr0..7` em 132..164,
+/// `pmpcfg0/1` em 164/168).
+#[repr(C)]
+pub struct TaskControlBlock {
+    pub tf: TrapFrame,
+    pub arch: ArchPmpConfig,
+    pub op: Op,
+    pub state: State,
+    mbox_valid: bool,
+    mbox_from: u8,
+    mbox_block: u8,
+    mbox: [usize; 4],
+}
+
+impl TaskControlBlock {
+    pub const fn new() -> Self {
+        Self { tf: TrapFrame::NEW, arch: ArchPmpConfig::EMPTY, op: Op::None,
+               state: State::Ready, mbox_valid: false, mbox_from: 0, mbox_block: 0, mbox: [0; 4] }
+    }
+}
+
+// Layout do TCB e contrato com o asm: se alguem reordenar campos, o BUILD
+// quebra aqui em vez do silicio.
+const _: () = {
+    assert!(core::mem::offset_of!(TaskControlBlock, tf) == 0);
+    assert!(core::mem::offset_of!(TaskControlBlock, arch) == 132);
+    assert!(core::mem::offset_of!(TrapFrame, pc) == 128);
+    assert!(core::mem::size_of::<ArchPmpConfig>() == 40);
+};
+
+static mut TCB_TABLE: [TaskControlBlock; MAX_TASKS] = [const { TaskControlBlock::new() }; MAX_TASKS];
+static mut READY: u8 = 0;
+static mut CUR: u8 = 0;
+static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
+static mut IRQ_LATCH: u32 = 0;
+static mut SEND_MASK: [u8; MAX_TASKS] = [0; MAX_TASKS];
+static mut IRQ_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
+
+#[inline(always)]
+fn tcb(i: usize) -> *mut TaskControlBlock {
+    unsafe { core::ptr::addr_of_mut!(TCB_TABLE).cast::<TaskControlBlock>().add(i) }
+}
+
+/// Único acesso aos TCBs. O `&mut` nasce e morre dentro da closure, então
+/// nunca existem dois `&mut` vivos para o mesmo TCB (anti-aliasing).
+#[inline(always)]
+pub fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
+    unsafe { f(&mut *tcb(i)) }
+}
+
+fn ready_on(i: usize) { unsafe { READY |= 1 << i } }
+fn ready_off(i: usize) { unsafe { READY &= !(1 << i) } }
+fn set_a0(cur: usize, status: usize) {
+    with_tcb(cur, |t| t.tf.regs[A0] = ((NO_OWNER as usize) << 8) | status)
+}
+fn block(i: usize, op: Op) {
+    with_tcb(i, |t| { t.op = op; t.state = State::Blocked; });
+    ready_off(i);
+}
+fn wake_task(i: usize, a0: usize) {
+    with_tcb(i, |t| { t.op = Op::None; t.state = State::Ready; t.tf.regs[A0] = a0; });
+    ready_on(i);
+}
+#[inline(always)]
+fn put_payload(d: &mut TaskControlBlock, from: usize, p: [usize; 4], block: u8) {
+    d.tf.regs[A0] = (from << 8) | ST_OK;
+    d.tf.regs[A1] = p[0];
+    d.tf.regs[A2] = p[1];
+    d.tf.regs[A3] = p[2];
+    d.tf.regs[A4] = p[3];
+    d.tf.regs[A5] = block as usize;
+}
+
+// ---------------------------------------------------------------------------
+// Boot: spawn, capacidades, posse de blocos
+// ---------------------------------------------------------------------------
+
+/// Registra a tarefa no slot `id`. O slot é ZERADO antes (`TaskControlBlock::new`):
+/// nada de estado velho de um ocupante anterior (regs, mbox, Faulted...).
+pub fn spawn(id: usize, pc: usize, sp: usize, arch: ArchPmpConfig) {
+    with_tcb(id, |t| {
+        *t = TaskControlBlock::new();
+        t.tf.regs[SP] = sp;
+        t.tf.pc = pc;
+        t.arch = arch;
+    });
+    ready_on(id);
+}
+
+/// Dá a posse inicial de um bloco zero-copy a uma tarefa (PMP + tabela).
+/// `false` = a tarefa não tem slot de PMP livre (boot deve abortar).
+pub fn grant_block(block: usize, owner: usize) -> bool {
+    if !Riscv32::set_ipc_block_owner(block, Some(owner)) {
+        return false;
+    }
+    unsafe { BLOCK_OWNER[block] = owner as u8 };
+    true
+}
+
+/// Capacidade: `from` pode fazer SEND para `to`.
+pub fn grant_send(from: usize, to: usize) { unsafe { SEND_MASK[from] |= 1 << to } }
+/// Capacidade: `task` pode fazer WAIT_IRQ na IRQ `irq` (n<32: sem shift louco).
+pub fn grant_irq(task: usize, irq: u8) { unsafe { IRQ_MASK[task] |= 1 << (irq & 31) } }
+
+// ---------------------------------------------------------------------------
+// Escalonador: ready_bitmap.trailing_zeros() — Priority = Task ID
+// ---------------------------------------------------------------------------
+
+/// Dispatch. Com `MIE=0` o kernel nunca e preemptido: IRQ e observada por
+/// poll (`mip & mie`). Sem tarefa pronta mas com driver em WaitIrq, a CPU
+/// dorme em `wfi` no M-mode (tickless: sem tick, sem contador).
+pub fn schedule() -> ! {
+    loop {
+        if let Some(irq) = Riscv32::pending_irq() {
+            handle_irq(irq);
+            continue;
+        }
+        let r = unsafe { READY };
+        if r != 0 {
+            let next = r.trailing_zeros() as usize;
+            unsafe { CUR = next as u8 };
+            Riscv32::context_switch_to(unsafe { &*tcb(next) });
+        }
+        if has_waiter() {
+            Riscv32::wait_for_interrupt();
+            continue;
+        }
+        let deadlock = is_deadlocked();
+        crate::console::quiesce(deadlock);
+        Riscv32::shutdown(!deadlock); // M7: deadlock sai != 0; repouso sai 0
+    }
+}
+
+/// M7: sem tarefa pronta e sem ninguem em WaitIrq, ainda ha tarefa viva
+/// bloqueada esperando reply (RecvReply(x!=ANY)) ou esperando recvs que nao
+/// vem -> deadlock. Servidor ocioso (RecvReply(ANY)) ou tarefa sem estado de
+/// espera = repouso normal (fim da demo).
+fn is_deadlocked() -> bool {
+    (0..MAX_TASKS).any(|i| with_tcb(i, |t| {
+        t.state == State::Blocked && matches!(t.op, Op::RecvReply(x) if x != ANY)
+    }))
+}
+
+fn has_waiter() -> bool {
+    (0..MAX_TASKS).any(|i| with_tcb(i, |t| matches!(t.op, Op::WaitIrq(_)) && t.state == State::Blocked))
+}
+
+fn wake(irq: u8) -> bool {
+    for i in 0..MAX_TASKS {
+        if with_tcb(i, |t| t.op == Op::WaitIrq(irq) && t.state == State::Blocked) {
+            wake_task(i, ((NO_OWNER as usize) << 8) | ST_OK);
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_irq(irq: u8) {
+    Riscv32::ack_and_mask_irq(irq); // ANTI-TEMPESTADE: desarma antes de acordar
+    if !wake(irq) { unsafe { IRQ_LATCH |= 1 << irq } }
+}
+
+// ---------------------------------------------------------------------------
+// Trap router (chamado pelo asm da arquitetura)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn coxinha_trap(cause: usize, tval: usize, mpp: usize) -> ! {
+    if mpp == 3 {
+        crate::console::fatal(cause, tval); // trap em M-mode = bug do kernel
+        Riscv32::shutdown(false); // exit != 0: CI enxerga o panico
+    }
+    let cur = unsafe { CUR as usize };
+    if cause & (1 << 31) != 0 {
+        let irq = (cause & 0x7FFF_FFFF) as u8;
+        #[cfg(feature = "trace")]
+        crate::console::report_preempt(cur, irq); // N2: UART polled em M-mode custa ~ms; so com "trace"
+        handle_irq(irq);
+    } else if cause == 8 {
+        with_tcb(cur, |t| t.tf.pc += 4); // REGRA CRITICA: mepc += 4 (ecall)
+        sys_ipc(cur);
+    } else {
+        handle_task_fault(cur, cause, tval);
+    }
+    schedule()
+}
+
+/// Fault handler separado: violacao de PMP/MPU ou instrucao ilegal. Tira a
+/// tarefa do bitmap, marca `Faulted`, libera os blocos dela, acorda quem
+/// esperava reply dela com ST_DEAD e devolve o controle ao escalonador.
+pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
+    with_tcb(id, |t| { t.state = State::Faulted; t.op = Op::None; });
+    ready_off(id);
+    for i in 0..MAX_TASKS {
+        if i != id && with_tcb(i, |o| o.op == Op::RecvReply(id as u8)) {
+            wake_task(i, ((NO_OWNER as usize) << 8) | ST_DEAD);
+        }
+    }
+    for b in 0..IPC_BLOCKS {
+        if unsafe { BLOCK_OWNER[b] } == id as u8 {
+            unsafe { BLOCK_OWNER[b] = NO_OWNER };
+            Riscv32::set_ipc_block_owner(b, None);
+        }
+    }
+    // IRQ latchada cujo unico solicitante morreu nao pode envenenar o futuro:
+    // devolve ao hardware qualquer bit que nenhuma tarefa viva tem capacidade p/ esperar (M6).
+    let mut alive = 0u32;
+    for i in 0..MAX_TASKS {
+        if with_tcb(i, |t| t.state != State::Faulted) {
+            alive |= unsafe { IRQ_MASK[i] };
+        }
+    }
+    unsafe { IRQ_LATCH &= alive };
+    crate::console::report_fault(id, cause, tval);
+}
+
+// ---------------------------------------------------------------------------
+// sys_ipc — a única syscall (estilo Resea)
+// ---------------------------------------------------------------------------
+
+fn sys_ipc(cur: usize) {
+    let (a0, p1, p2, p3, p4, blk) = with_tcb(cur, |t| {
+        (t.tf.regs[A0], t.tf.regs[A1], t.tf.regs[A2], t.tf.regs[A3], t.tf.regs[A4], t.tf.regs[A5] as u8)
+    });
+    let flags = a0 >> 8;
+    let target = a0 & 0xFF;
+
+    // N7: flags==0 ou bits desconhecidos: se cair fora, a0 volta INALTERADO e
+    // o chamador leria "status" = destino. Resposta explicita: ST_BAD.
+    if flags == 0 || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ) != 0 {
+        set_a0(cur, ST_BAD);
+        return;
+    }
+    if flags & FLAG_WAIT_IRQ != 0 {
+        // N4: só IRQ representavel no latch de 32 bits; irq>=32 faria
+        // `1 << irq` girar o shift (debug: panic; release: mascara -> bit de
+        // outra IRQ, consumindo latch alheio).
+        if target >= 32 {
+            set_a0(cur, ST_BAD);
+            return;
+        }
+        let irq = target as u8;
+        if unsafe { IRQ_MASK[cur] } & (1 << irq) == 0 {
+            set_a0(cur, ST_DENIED); // sem capacidade p/ essa IRQ
+            return;
+        }
+        if unsafe { IRQ_LATCH & (1 << irq) } != 0 {
+            unsafe { IRQ_LATCH &= !(1 << irq) };
+            set_a0(cur, ST_OK);
+            return;
+        }
+        block(cur, Op::WaitIrq(irq));
+        return;
+    }
+
+    if flags & FLAG_SEND != 0 {
+        if target >= MAX_TASKS || target == cur {
+            set_a0(cur, ST_BAD);
+            return;
+        }
+        if unsafe { SEND_MASK[cur] } & (1 << target) == 0 {
+            set_a0(cur, ST_DENIED); // sem capacidade p/ esse destino
+            return;
+        }
+        let (dstate, dop, dfull) = with_tcb(target, |d| (d.state, d.op, d.mbox_valid));
+        if dstate == State::Faulted {
+            set_a0(cur, ST_DEAD);
+            return;
+        }
+        let waiting = dstate == State::Blocked && (dop == Op::RecvReply(ANY) || dop == Op::RecvReply(cur as u8));
+        if !waiting && dfull {
+            with_tcb(cur, |t| t.tf.regs[A3] = MBOX_TAG); // a3=MBOX_TAG: caixa cheia
+            set_a0(cur, ST_BUSY); // nada se perde, nada muda (posse intacta)
+            return;
+        }
+        // Bloco zero-copy: so o dono transfere; a posse viaja no SEND.
+        if blk != NO_BLOCK {
+            if (blk as usize) >= IPC_BLOCKS || unsafe { BLOCK_OWNER[blk as usize] } != cur as u8 {
+                set_a0(cur, ST_BAD);
+                return;
+            }
+            if !Riscv32::set_ipc_block_owner(blk as usize, Some(target)) {
+                set_a0(cur, ST_BAD); // destino sem slot de PMP livre: posse intacta
+                return;
+            }
+            unsafe { BLOCK_OWNER[blk as usize] = target as u8 };
+        }
+        if waiting {
+            with_tcb(target, |d| { d.op = Op::None; d.state = State::Ready; put_payload(d, cur, [p1, p2, p3, p4], blk); });
+            ready_on(target);
+        } else {
+            with_tcb(target, |d| { d.mbox = [p1, p2, p3, p4]; d.mbox_from = cur as u8; d.mbox_block = blk; d.mbox_valid = true; });
+        }
+        with_tcb(cur, |t| t.tf.regs[A0] = ((target as usize) << 8) | ST_OK);
+        if flags & FLAG_RECV != 0 { block(cur, Op::RecvReply(target as u8)) } // chamada sincrona
+        // DIRECT PROCESS SWITCH so se ninguem de prioridade maior esta pronto.
+        if waiting && unsafe { READY } & ((1u8 << target) - 1) == 0 {
+            unsafe { CUR = target as u8 };
+            Riscv32::context_switch_to(unsafe { &*tcb(target) });
+        }
+        return;
+    }
+
+    if flags & FLAG_RECV != 0 {
+        let got = with_tcb(cur, |t| {
+            if t.mbox_valid { t.mbox_valid = false; Some((t.mbox_from as usize, t.mbox, t.mbox_block)) } else { None }
+        });
+        if let Some((from, m, b)) = got {
+            with_tcb(cur, |t| put_payload(t, from, m, b));
+            return;
+        }
+        block(cur, Op::RecvReply(ANY));
+    }
+}

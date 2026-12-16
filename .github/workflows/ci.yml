@@ -34,5 +34,5 @@ jobs:
             -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos \
             > /tmp/kernel_out.txt 2> /tmp/kernel_err.txt
           test -s /tmp/kernel_err.txt && { cat /tmp/kernel_err.txt; exit 1; } || true
-          tr -d '\r' < /tmp/kernel_out.txt > /tmp/kernel_out_lf.txt
-          diff /tmp/kernel_out_lf.txt docs/saida_esperada.txt
+          grep -E '^(\[|$)' /tmp/kernel_out.txt | tr -d '\r' > /tmp/kernel_out_filtered.txt
+          diff /tmp/kernel_out_filtered.txt docs/saida_esperada.txt

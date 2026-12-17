@@ -78,7 +78,11 @@ jobs:
           illegals=$(awk '/desc=illegal_instruction/ { n++ } END { print n+0 }' /tmp/int.log)
           echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
           echo "::warning::user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
-          test "$ecalls" -eq 20
+          # user_ecall muda a cada fatia da demo (85 no Est.1, fatia 2). Faixa em vez
+          # de numero exato: pega demo que nao roda e tempestade de traps sem exigir
+          # recalibracao a cada mudanca de tarefa.
+          test "$ecalls" -ge 60
+          test "$ecalls" -le 120
           test "$faults" -eq 1
           test "$timers" -eq 1
           test "$illegals" -eq 0

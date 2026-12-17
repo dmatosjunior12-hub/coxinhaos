@@ -79,7 +79,7 @@ cargo build --release --no-default-features
 
 1. **Build sem warnings**: `cargo build --release` e `cargo build --release --no-default-features` limpos (zero warnings).
 2. **QEMU determinístico vs referência**: saida idêntica a `docs/saida_esperada.txt` em duas execucoes consecutivas.
-3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz exatamente 20 `user_ecall` + 1 `fault_load` + 1 `m_timer` async; zero `illegal_instruction`; zero IRQ em loop.
+3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz 85 `user_ecall` (o CI aceita a faixa 60..120, porque o numero muda a cada fatia da demo) + exatamente 1 `fault_load` + 1 `m_timer` async; zero `illegal_instruction`; zero IRQ em loop.
 4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `wait_irq(39)` → `ST_BAD`; `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`.
 
 ## Métricas e limites (não misturar)

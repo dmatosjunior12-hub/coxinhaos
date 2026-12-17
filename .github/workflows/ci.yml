@@ -29,7 +29,22 @@ jobs:
           command -v qemu-system-riscv32
 
       - name: Build release (com feature trace, padrão da demo)
-        run: cargo build --release
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee /tmp/build.log
+
+      # O log de job do Actions nao e acessivel de todo ambiente; os erros do
+      # rustc vao para anotacoes (visiveis pela API/UI) em vez de so no log.
+      - name: Publicar erro do build como anotacao
+        if: failure()
+        run: |
+          [ -f /tmp/build.log ] || exit 0
+          python3 - <<'PY'
+          import re
+          text = open('/tmp/build.log', errors='replace').read()
+          for block in re.split(r'\n(?=error)', text)[1:6]:
+              print('::error::' + ' '.join(block.split())[:900])
+          PY
 
       - name: Verificar orçamento de SLOC e ELF
         run: bash scripts/check-kernel-budget.sh

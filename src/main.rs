@@ -28,7 +28,10 @@ mod platform;
 
 use arch::riscv32::Riscv32;
 use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
-use kernel::{FLAG_RECV, FLAG_SEND, FLAG_WAIT_IRQ, IPC_BLOCK_SIZE, NO_BLOCK, ST_DEAD};
+use kernel::{
+    FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
+    FLAG_WAIT_IRQ, IPC_BLOCK_SIZE, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK,
+};
 use platform::qemu_virt::{CLINT, IRQ_MTI, MTIME, MTIMECMP, TICKS_PER_MS, UART0};
 use platform::{CurrentPlatform, Platform};
 
@@ -49,13 +52,23 @@ pub const TASK_APP_STACK: usize = 0x8001_8000;
 pub const TASK_TEST_TEXT: usize = 0x8001_9000;
 pub const TASK_TEST_DATA: usize = 0x8001_A000;
 pub const TASK_TEST_STACK: usize = 0x8001_B000;
-pub const IPC_POOL: usize = 0x8002_0000;
+pub const TASK_SUP_TEXT: usize = 0x8001_C000;
+pub const TASK_SUP_DATA: usize = 0x8001_D000;
+pub const TASK_SUP_STACK: usize = 0x8001_E000;
+pub const TASK_WORKER_TEXT: usize = 0x8001_F000;
+pub const STACK_POOL: usize = 0x8002_0000;
+pub const IPC_POOL: usize = 0x8003_0000;
 pub const PAGE: usize = 0x1000;
 
 pub const TIMER: usize = 0;
 pub const UART: usize = 1;
 pub const APP: usize = 2;
 pub const TEST: usize = 3;
+pub const SUP: usize = 4;
+
+// arg da tarefa criada em runtime (vai em a1 e volta como a1 no worker)
+pub const JOB_REPORT: usize = 0;
+pub const JOB_SPIN: usize = 1;
 
 // protocolo do driver de timer (a1)
 pub const REQ_DELAY: usize = 0;
@@ -88,6 +101,22 @@ const TEST_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
     .region(0, TASK_TEST_TEXT, PAGE, PMP_R | PMP_X)
     .region(1, TASK_TEST_DATA, PAGE, PMP_R | PMP_W)
     .region(2, TASK_TEST_STACK, PAGE, PMP_R | PMP_W);
+
+const SUP_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
+    .region(0, TASK_SUP_TEXT, PAGE, PMP_R | PMP_X)
+    .region(1, TASK_SUP_DATA, PAGE, PMP_R | PMP_W)
+    .region(2, TASK_SUP_STACK, PAGE, PMP_R | PMP_W);
+
+/// Imagem das tarefas criadas em runtime: código compartilhado em
+/// `.task_worker.text` e pilha própria no pool (slot = id). O núcleo não
+/// conhece nenhum desses endereços — só chama esta função do BSP.
+fn worker_image(id: usize) -> (usize, usize, ArchPmpConfig) {
+    let stack = STACK_POOL + id * PAGE;
+    let pmp = ArchPmpConfig::EMPTY
+        .region(0, TASK_WORKER_TEXT, PAGE, PMP_R | PMP_X)
+        .region(1, stack, PAGE, PMP_R | PMP_W);
+    (task_worker as usize, stack + PAGE, pmp)
+}
 
 // ---------------------------------------------------------------------------
 // Console do kernel (M-mode): UART0 polled. Reporta fault, preempção, fim.
@@ -122,7 +151,7 @@ pub mod console {
         }
     }
     pub fn boot() {
-        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 4 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
+        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
         puts(b"[coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B\n");
     }
     #[cfg(feature = "trace")]
@@ -214,10 +243,21 @@ pub extern "C" fn coxinha_boot() -> ! {
     let uart_entry: extern "C" fn() -> ! = task_uart;
     let app_entry: extern "C" fn() -> ! = task_app;
     let test_entry: extern "C" fn() -> ! = task_test;
+    let sup_entry: extern "C" fn() -> ! = task_sup;
     kernel::spawn(TIMER, timer_entry as usize, TASK_TIMER_STACK + PAGE, TIMER_PMP);
     kernel::spawn(UART, uart_entry as usize, TASK_UART_STACK + PAGE, UART_PMP);
     kernel::spawn(APP, app_entry as usize, TASK_APP_STACK + PAGE, APP_PMP);
     kernel::spawn(TEST, test_entry as usize, TASK_TEST_STACK + PAGE, TEST_PMP);
+    kernel::spawn(SUP, sup_entry as usize, TASK_SUP_STACK + PAGE, SUP_PMP);
+    kernel::set_task_image(worker_image);
+    kernel::grant_create(SUP);
+    for i in 5..kernel::MAX_TASKS {
+        kernel::grant_send(i, SUP);
+        kernel::grant_send(SUP, i);
+        kernel::grant_kill(SUP, i);
+    }
+    kernel::grant_send(SUP, UART);
+    kernel::grant_send(UART, SUP);
     // capacidades: quem pode enviar a quem, quem pode esperar qual IRQ
     for (from, to) in [
         (APP, TIMER),
@@ -235,7 +275,11 @@ pub extern "C" fn coxinha_boot() -> ! {
     // blocos zero-copy iniciais: app fala com a UART (bloco 0); timer guarda
     // o watchdog no bloco 1 (mantem a posse: a UART so le durante o print);
     // test usa o bloco 2 para o relatorio
-    if !kernel::grant_block(0, APP) || !kernel::grant_block(1, TIMER) || !kernel::grant_block(2, TEST) {
+    if !kernel::grant_block(0, APP)
+        || !kernel::grant_block(1, TIMER)
+        || !kernel::grant_block(2, TEST)
+        || !kernel::grant_block(3, SUP)
+    {
         console::fatal(0xBAD0, 0);
         CurrentPlatform::shutdown(false);
     }
@@ -461,6 +505,68 @@ pub extern "C" fn task_test() -> ! {
         // a UART imprime e devolve o bloco 2 no ack (a2=ACK_TAG)
         sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 2);
         sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        loop {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 — Supervisor do Estágio 1 (U-mode): cria, cede a vez, mata e sonda
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_OK: [u8; 96] = *b"[stage1] 11 criadas em runtime (16 TCBs); yield, kill, exit e sonda ST_DEAD ok; 12a -> ST_BUSY\n\0";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_FAIL: [u8; 48] = *b"[stage1] FALHA em create/yield/kill/exit/probe\n\0";
+
+#[unsafe(link_section = ".task_sup.text")]
+#[no_mangle]
+pub extern "C" fn task_sup() -> ! {
+    unsafe {
+        let mut ok = true;
+        // W5 nasce, o supervisor cede a vez; W5 relata e fica esperando reply.
+        ok &= sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, 0, 0, 0, 0).0 == ((5 << 8) | ST_OK);
+        ok &= sys_call(FLAG_TASK_YIELD << 8, 0, 0, 0, 0, 0).0 & 0xFF == ST_OK;
+        let (from, id, _, _, _, _) =
+            sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        let from = from >> 8;
+        ok &= from == 5 && id == 5;
+        sys_call((FLAG_SEND << 8) | from, 0, 0, 0, 0, NO_BLOCK as usize); // reply: W5 sai
+        // W6..W15: nove relatam, W15 gira em loop até o KILL.
+        for k in 0..10 {
+            let job = if k == 9 { JOB_SPIN } else { JOB_REPORT };
+            ok &= sys_call(FLAG_TASK_CREATE << 8, job, 0, 0, 0, 0).0 == (((6 + k) << 8) | ST_OK);
+        }
+        ok &= (sys_call((FLAG_TASK_KILL << 8) | 15, 0, 0, 0, 0, 0).0 & 0xFF) == ST_OK;
+        for _ in 0..9 {
+            let (from, id, _, _, _, _) =
+                sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+            ok &= (from >> 8) == id && (6..15).contains(&id);
+            sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
+        }
+        // W5 já saiu por EXIT: sonda devolve ST_DEAD. Tabela cheia: ST_BUSY.
+        ok &= (sys_call((FLAG_SEND << 8) | 5, 0, 0, 0, 0, NO_BLOCK as usize).0 & 0xFF) == ST_DEAD;
+        ok &= (sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, 0, 0, 0, 0).0 & 0xFF) == ST_BUSY;
+        put_block(3, if ok { SUP_OK.as_ptr() } else { SUP_FAIL.as_ptr() });
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
+        sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, 0);
+        loop {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Worker — código único das tarefas criadas em runtime
+// ---------------------------------------------------------------------------
+
+#[unsafe(link_section = ".task_worker.text")]
+#[no_mangle]
+pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
+    unsafe {
+        if job == JOB_SPIN {
+            loop {}
+        }
+        // relata ao supervisor (id no payload) e espera o reply para sair
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | SUP, id, job, 0, 0, NO_BLOCK as usize);
+        sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, 0);
         loop {}
     }
 }

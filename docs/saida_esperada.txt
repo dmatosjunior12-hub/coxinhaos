@@ -1,4 +1,4 @@
-[coxinhaos] boot ok | kernel M-mode @0x80000000 + 4 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless
+[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless
 [coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B
 [coxinhaos] PREEMPT task 3 interrompida em U-mode pela IRQ 7 (trap de hardware, MPP=U)
 [app] Ola do U-mode! Dormi 400 ms em tickless (wfi) e esta linha saiu do bloco zero-copy 0 (.ipc_pool, 256 B) direto na UART.
@@ -7,6 +7,7 @@
 [coxinhaos] -> task marcada Faulted e fora do ready_bitmap
 [coxinhaos] -> kernel, timer, uart e test SEGUEM VIVOS (isolamento por hardware)
 [test] preempcao de hardware no meio do loop quente: t0 preservado (ok)
+[stage1] 11 criadas em runtime (16 TCBs); yield, kill, exit e sonda ST_DEAD ok; 12a -> ST_BUSY
 [timer->uart] watchdog: a task 2 morreu no PMP fault e o sistema SEGUE VIVO: timer, uart e kernel ok!
 
 [coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo

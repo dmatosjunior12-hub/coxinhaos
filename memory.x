@@ -97,8 +97,20 @@ SECTIONS
     ASSERT(SIZEOF(.task_test.data) <= 4096, ".task_test.data > 4 KiB")
     .task_test.stack 0x8001B000 (NOLOAD) : { . = . + 4096; } > RAM
 
+    /* ---------- Estagio 1: supervisor + worker + pool de pilhas ---------- */
+    .task_sup.text 0x8001C000 : { KEEP(*(.task_sup.text*)) } > RAM
+    ASSERT(SIZEOF(.task_sup.text) <= 4096, ".task_sup.text > 4 KiB")
+    .task_sup.data 0x8001D000 : { KEEP(*(.task_sup.data*)) } > RAM
+    ASSERT(SIZEOF(.task_sup.data) <= 4096, ".task_sup.data > 4 KiB")
+    .task_sup.stack 0x8001E000 (NOLOAD) : { . = . + 4096; } > RAM
+    .task_worker.text 0x8001F000 : { KEEP(*(.task_worker.text*)) } > RAM
+    ASSERT(SIZEOF(.task_worker.text) <= 4096, ".task_worker.text > 4 KiB")
+    /* 16 pilhas de 4 KiB, uma por id: slot 0 = id 0 .. slot 15 = id 15 */
+    .task_stacks 0x80020000 (NOLOAD) : { . = . + 0x10000; } > RAM
+    ASSERT(SIZEOF(.task_stacks) == 0x10000, ".task_stacks precisa ter 64 KiB")
+
     /* ---------- .ipc_pool: 16 blocos alinhados de 256 B ---------- */
-    .ipc_pool 0x80020000 (NOLOAD) : { . = . + 4096; } > RAM
+    .ipc_pool 0x80030000 (NOLOAD) : { . = . + 4096; } > RAM
     ASSERT(SIZEOF(.ipc_pool) == 4096, ".ipc_pool precisa ter exatamente 4 KiB")
 
     /* as tarefas precisam cair nas SUAS particoes de codigo */
@@ -110,6 +122,8 @@ SECTIONS
        para a pagina da vizinha por falta de posicao explicita). */
     ASSERT(ADDR(.task_timer.text) == 0x80010000 && ADDR(.task_uart.text) == 0x80013000, "enderecos de .task_*.text mudaram")
     ASSERT(ADDR(.task_app.text) == 0x80016000 && ADDR(.task_test.text) == 0x80019000, "enderecos de .task_*.text mudaram")
+    ASSERT(ADDR(.task_sup.text) == 0x8001C000 && ADDR(.task_worker.text) == 0x8001F000, "enderecos do Estagio 1 mudaram")
+    ASSERT(ADDR(.task_stacks) == 0x80020000 && ADDR(.ipc_pool) == 0x80030000, "pool de pilhas/ipc_pool mudaram")
 
     /DISCARD/ : { *(.eh_frame .eh_frame.*) *(.comment) *(.riscv.attributes) }
 }

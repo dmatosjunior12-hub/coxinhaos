@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, arena/8ab02e70-coxinhaos ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, arena/8ab02e70-coxinhaos ]
 
 jobs:
   build-and-verify:
@@ -23,19 +23,54 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc cloc
 
       - name: Build release (com feature trace, padrão da demo)
-        run: cargo build --release
+        run: RUSTFLAGS="-D warnings" cargo build --release
 
       - name: Verificar orçamento de SLOC e ELF
         run: bash scripts/check-kernel-budget.sh
 
-      - name: Build release (producao, sem trace)
-        run: cargo build --release --no-default-features
-
-      - name: Rodar QEMU e comparar saida com a referência
+      - name: Rodar QEMU (trace) e comparar com a referência — execucao 1
         run: |
           timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none \
             -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos \
-            > /tmp/kernel_out.txt 2> /tmp/kernel_err.txt
-          test -s /tmp/kernel_err.txt && { cat /tmp/kernel_err.txt; exit 1; } || true
-          grep -E '^(\[|$)' /tmp/kernel_out.txt | tr -d '\r' > /tmp/kernel_out_filtered.txt
-          diff /tmp/kernel_out_filtered.txt docs/saida_esperada.txt
+            > /tmp/kernel_out1.txt 2> /tmp/kernel_err1.txt
+          test -s /tmp/kernel_err1.txt && { cat /tmp/kernel_err1.txt; exit 1; } || true
+          tr -d '\r' < /tmp/kernel_out1.txt > /tmp/kernel_out1_clean.txt
+          diff /tmp/kernel_out1_clean.txt docs/saida_esperada.txt
+
+      - name: Rodar QEMU novamente (determinismo) — execucao 2
+        run: |
+          timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none \
+            -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos \
+            > /tmp/kernel_out2.txt 2> /tmp/kernel_err2.txt
+          test -s /tmp/kernel_err2.txt && { cat /tmp/kernel_err2.txt; exit 1; } || true
+          tr -d '\r' < /tmp/kernel_out2.txt > /tmp/kernel_out2_clean.txt
+          diff /tmp/kernel_out2_clean.txt docs/saida_esperada.txt
+          diff /tmp/kernel_out1_clean.txt /tmp/kernel_out2_clean.txt
+
+      - name: Verificar interrupcoes com -d int
+        run: |
+          timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none -d int -D /tmp/int.log \
+            -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos >/dev/null 2>&1
+          ecalls=$(grep -c 'desc=user_ecall' /tmp/int.log)
+          faults=$(grep -c 'desc=fault_load' /tmp/int.log)
+          timers=$(grep -c 'desc=m_timer' /tmp/int.log)
+          illegals=$(grep -c 'desc=illegal_instruction' /tmp/int.log)
+          echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
+          test "$ecalls" -eq 20
+          test "$faults" -eq 1
+          test "$timers" -eq 1
+          test "$illegals" -eq 0
+
+      - name: Build release (producao, sem trace) — apenas compila, zero warnings
+        run: RUSTFLAGS="-D warnings" cargo build --release --no-default-features
+
+      - name: Teste de mutacao do contexto (regressao A1: t0 deve ser restaurado)
+        run: |
+          cp src/arch/riscv32.rs /tmp/riscv32.good.rs
+          sed -i 's/4,5,6,7,8,9,11/4,6,7,8,9,11/' src/arch/riscv32.rs
+          cargo build --release >/tmp/mut_build.log 2>&1
+          timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none \
+            -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos > /tmp/mut_out.txt 2>&1
+          cp /tmp/riscv32.good.rs src/arch/riscv32.rs
+          cargo build --release >/tmp/mut_restore.log 2>&1
+          grep -q 'FALHA' /tmp/mut_out.txt

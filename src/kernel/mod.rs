@@ -1,12 +1,13 @@
 //! CoxinhaOS — núcleo sem `asm!` nem `alloc`, ligado ao backend selecionado no build.
 //!
-//! * **Priority = Task ID**: tarefa `i` tem prioridade `i` (0 = maior). O
-//!   escalonador inteiro é `READY.trailing_zeros()` — sem filas, sem `next`.
+//! * **Prioridade por nível**: cada tarefa tem prioridade própria (`PRIO`);
+//!   `READY[p]` é o bitmap do nível p e `LEVELS.trailing_zeros()` dá o nível
+//!   mais alto. Dentro do nível, um cursor roda em round-robin (sem quantum).
 //! * **Stackless**: bloquear = gravar um `Op` (1 byte) no TCB e sair; o
 //!   kernel nunca suspende função no meio.
 //! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ`.
-//! * **Direct Process Switch** só quando nenhuma tarefa de prioridade maior
-//!   está pronta (sem inversão de prioridade): `higher = READY & ((1<<dst)-1)`.
+//! * **Direct Process Switch** só quando nenhum nível de prioridade maior tem
+//!   tarefa pronta: `LEVELS & ((1 << PRIO[dst]) - 1) == 0`.
 //! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
 //!   `IRQ_MASK[t]` (quais IRQs `t` pode esperar). Sem máscara → `ST_DENIED`.
 //! * **Caixa de entrada de 1 slot**: cheia → `ST_BUSY` (nada é transferido).
@@ -15,7 +16,7 @@ use crate::arch::riscv32::Riscv32;
 use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
 use crate::platform::{CurrentPlatform, Platform};
 
-pub const MAX_TASKS: usize = 8;
+pub const MAX_TASKS: usize = 16;
 pub const IPC_BLOCKS: usize = 16;
 pub const IPC_BLOCK_SIZE: usize = 256;
 pub const NO_BLOCK: u8 = 0xFF;
@@ -25,6 +26,14 @@ pub const ANY: u8 = 0xFF;
 pub const FLAG_SEND: usize = 1;
 pub const FLAG_RECV: usize = 2;
 pub const FLAG_WAIT_IRQ: usize = 4;
+pub const FLAG_TASK_CREATE: usize = 8;
+pub const FLAG_TASK_EXIT: usize = 16;
+pub const FLAG_TASK_KILL: usize = 32;
+pub const FLAG_TASK_YIELD: usize = 64;
+
+/// Imagem de uma tarefa criada em runtime: (pc, sp, PMP). Fornecida pelo BSP
+/// em `set_task_image` — o núcleo não conhece endereço de código de tarefa.
+pub type TaskImage = fn(usize) -> (usize, usize, ArchPmpConfig);
 
 pub const ST_OK: usize = 0;
 pub const ST_DEAD: usize = 1;
@@ -38,7 +47,7 @@ pub const MBOX_TAG: usize = 0x4D42; // a3 padrao no ack de mailbox cheia
 pub enum Op { None, RecvReply(u8), WaitIrq(u8) }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum State { Ready, Blocked, Faulted }
+pub enum State { Free, Ready, Blocked, Faulted, Dead }
 
 /// TCB. Layout `#[repr(C)]` casado com o asm: `tf` em 0 (mscratch aponta
 /// para cá em U-mode) e `arch` em 132 (`pmpaddr0..7` em 132..164,
@@ -58,7 +67,7 @@ pub struct TaskControlBlock {
 impl TaskControlBlock {
     pub const fn new() -> Self {
         Self { tf: TrapFrame::NEW, arch: ArchPmpConfig::EMPTY, op: Op::None,
-               state: State::Ready, mbox_valid: false, mbox_from: 0, mbox_block: 0, mbox: [0; 4] }
+               state: State::Free, mbox_valid: false, mbox_from: 0, mbox_block: 0, mbox: [0; 4] }
     }
 }
 
@@ -72,12 +81,24 @@ const _: () = {
 };
 
 static mut TCB_TABLE: [TaskControlBlock; MAX_TASKS] = [const { TaskControlBlock::new() }; MAX_TASKS];
-static mut READY: u8 = 0;
+/// Prioridade efetiva por tarefa (0 = maior). No boot, prio = id.
+static mut PRIO: [u8; MAX_TASKS] = [0; MAX_TASKS];
+/// READY[p] = bitmap das tarefas prontas no nível de prioridade p.
+static mut READY: [u16; MAX_TASKS] = [0; MAX_TASKS];
+/// Bit p ligado = nível p tem pelo menos uma tarefa pronta.
+static mut LEVELS: u32 = 0;
+/// Último id despachado em cada nível — é o cursor do round-robin.
+static mut CURSOR: [u8; MAX_TASKS] = [0; MAX_TASKS];
+/// Tarefas que cederam a vez (YIELD): voltam quando não sobra ninguém pronto.
+static mut DEFER: u32 = 0;
 static mut CUR: u8 = 0;
 static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
 static mut IRQ_LATCH: u32 = 0;
-static mut SEND_MASK: [u8; MAX_TASKS] = [0; MAX_TASKS];
+static mut SEND_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut IRQ_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
+static mut CREATE_MASK: u32 = 0;
+static mut KILL_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
+static mut TASK_IMAGE: Option<TaskImage> = None;
 
 #[inline(always)]
 fn tcb(i: usize) -> *mut TaskControlBlock {
@@ -91,8 +112,35 @@ pub fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
     unsafe { f(&mut *tcb(i)) }
 }
 
-fn ready_on(i: usize) { unsafe { READY |= 1 << i } }
-fn ready_off(i: usize) { unsafe { READY &= !(1 << i) } }
+fn ready_on(i: usize) {
+    unsafe {
+        let p = PRIO[i] as usize;
+        READY[p] |= 1 << i;
+        LEVELS |= 1 << p;
+    }
+}
+fn ready_off(i: usize) {
+    unsafe {
+        let p = PRIO[i] as usize;
+        READY[p] &= !(1 << i);
+        if READY[p] == 0 { LEVELS &= !(1 << p); }
+    }
+}
+
+/// Próxima tarefa: prioridade mais alta e, dentro dela, rotação pelo cursor
+/// (round-robin entre iguais, sem quantum: a rotação acontece no evento de
+/// escalonamento). `trailing_zeros` continua sendo O(1).
+fn pick() -> Option<usize> {
+    let levels = unsafe { LEVELS };
+    if levels == 0 { return None; }
+    let p = levels.trailing_zeros() as usize;
+    let bm = unsafe { READY[p] } as u32;
+    let cur = unsafe { CURSOR[p] } as u32;
+    let after = bm & !((1u32 << (cur + 1)) - 1); // ids depois do último despachado
+    let next = (if after != 0 { after } else { bm }).trailing_zeros() as usize;
+    unsafe { CURSOR[p] = next as u8 };
+    Some(next)
+}
 fn set_a0(cur: usize, status: usize) {
     with_tcb(cur, |t| t.tf.regs[A0] = ((NO_OWNER as usize) << 8) | status)
 }
@@ -126,7 +174,9 @@ pub fn spawn(id: usize, pc: usize, sp: usize, arch: ArchPmpConfig) {
         t.tf.regs[SP] = sp;
         t.tf.pc = pc;
         t.arch = arch;
+        t.state = State::Ready;
     });
+    unsafe { PRIO[id] = id as u8 };
     ready_on(id);
 }
 
@@ -144,9 +194,15 @@ pub fn grant_block(block: usize, owner: usize) -> bool {
 pub fn grant_send(from: usize, to: usize) { unsafe { SEND_MASK[from] |= 1 << to } }
 /// Capacidade: `task` pode fazer WAIT_IRQ na IRQ `irq` (n<32: sem shift louco).
 pub fn grant_irq(task: usize, irq: u8) { unsafe { IRQ_MASK[task] |= 1 << (irq & 31) } }
+/// Capacidade: `task` pode criar tarefas (FLAG_TASK_CREATE).
+pub fn grant_create(task: usize) { unsafe { CREATE_MASK |= 1 << task } }
+/// Capacidade: `from` pode matar `to` (FLAG_TASK_KILL).
+pub fn grant_kill(from: usize, to: usize) { unsafe { KILL_MASK[from] |= 1 << to } }
+/// Imagem única das tarefas criadas em runtime (fornecida pelo BSP).
+pub fn set_task_image(f: TaskImage) { unsafe { TASK_IMAGE = Some(f) } }
 
 // ---------------------------------------------------------------------------
-// Escalonador: ready_bitmap.trailing_zeros() — Priority = Task ID
+// Escalonador: nível mais alto (LEVELS) + cursor round-robin dentro do nível
 // ---------------------------------------------------------------------------
 
 /// Dispatch. Com `MIE=0` o kernel nunca e preemptido: IRQ e observada por
@@ -158,9 +214,18 @@ pub fn schedule() -> ! {
             handle_irq(irq);
             continue;
         }
-        let r = unsafe { READY };
-        if r != 0 {
-            let next = r.trailing_zeros() as usize;
+        if unsafe { LEVELS } == 0 && unsafe { DEFER } != 0 {
+            // YIELD: sem ninguém pronto, os deferidos voltam com ST_OK.
+            let deferred = unsafe { DEFER };
+            unsafe { DEFER = 0 };
+            for i in 0..MAX_TASKS {
+                if deferred & (1 << i) != 0 {
+                    set_a0(i, ((NO_OWNER as usize) << 8) | ST_OK);
+                    ready_on(i);
+                }
+            }
+        }
+        if let Some(next) = pick() {
             unsafe { CUR = next as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(next) });
         }
@@ -232,8 +297,17 @@ pub extern "C" fn coxinha_trap(cause: usize, tval: usize, mpp: usize) -> ! {
 /// tarefa do bitmap, marca `Faulted`, libera os blocos dela, acorda quem
 /// esperava reply dela com ST_DEAD e devolve o controle ao escalonador.
 pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
-    with_tcb(id, |t| { t.state = State::Faulted; t.op = Op::None; });
+    reap(id, true);
+    crate::console::report_fault(id, cause, tval);
+}
+
+/// Tira a tarefa de cena (fault, EXIT ou KILL): fora do READY/DEFER, libera os
+/// blocos dela, acorda quem esperava reply com ST_DEAD e poda o IRQ_LATCH pelas
+/// capacidades que continuam vivas (M6).
+fn reap(id: usize, faulted: bool) {
+    with_tcb(id, |t| { t.state = if faulted { State::Faulted } else { State::Dead }; t.op = Op::None; });
     ready_off(id);
+    unsafe { DEFER &= !(1 << id) };
     for i in 0..MAX_TASKS {
         if i != id && with_tcb(i, |o| o.op == Op::RecvReply(id as u8)) {
             wake_task(i, ((NO_OWNER as usize) << 8) | ST_DEAD);
@@ -245,16 +319,13 @@ pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
             Riscv32::set_ipc_block_owner(b, None);
         }
     }
-    // IRQ latchada cujo unico solicitante morreu nao pode envenenar o futuro:
-    // devolve ao hardware qualquer bit que nenhuma tarefa viva tem capacidade p/ esperar (M6).
     let mut alive = 0u32;
     for i in 0..MAX_TASKS {
-        if with_tcb(i, |t| t.state != State::Faulted) {
+        if matches!(with_tcb(i, |t| t.state), State::Ready | State::Blocked) {
             alive |= unsafe { IRQ_MASK[i] };
         }
     }
     unsafe { IRQ_LATCH &= alive };
-    crate::console::report_fault(id, cause, tval);
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +341,16 @@ fn sys_ipc(cur: usize) {
 
     // N7: flags==0 ou bits desconhecidos: se cair fora, a0 volta INALTERADO e
     // o chamador leria "status" = destino. Resposta explicita: ST_BAD.
-    if flags == 0 || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ) != 0 {
+    if flags == 0
+        || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ | FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD) != 0
+    {
         set_a0(cur, ST_BAD);
+        return;
+    }
+    let ops = flags & (FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD);
+    if ops != 0 {
+        if ops.count_ones() != 1 { set_a0(cur, ST_BAD); return; }
+        sys_task(cur, ops, target);
         return;
     }
     if flags & FLAG_WAIT_IRQ != 0 {
@@ -306,7 +385,7 @@ fn sys_ipc(cur: usize) {
             return;
         }
         let (dstate, dop, dfull) = with_tcb(target, |d| (d.state, d.op, d.mbox_valid));
-        if dstate == State::Faulted {
+        if matches!(dstate, State::Free | State::Faulted | State::Dead) {
             set_a0(cur, ST_DEAD);
             return;
         }
@@ -337,7 +416,7 @@ fn sys_ipc(cur: usize) {
         with_tcb(cur, |t| t.tf.regs[A0] = ((target as usize) << 8) | ST_OK);
         if flags & FLAG_RECV != 0 { block(cur, Op::RecvReply(target as u8)) } // chamada sincrona
         // DIRECT PROCESS SWITCH so se ninguem de prioridade maior esta pronto.
-        if waiting && unsafe { READY } & ((1u8 << target) - 1) == 0 {
+        if waiting && unsafe { LEVELS & ((1u32 << PRIO[target] as u32) - 1) } == 0 {
             unsafe { CUR = target as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(target) });
         }
@@ -353,5 +432,60 @@ fn sys_ipc(cur: usize) {
             return;
         }
         block(cur, Op::RecvReply(ANY));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLAG_TASK_*: tarefas em runtime (mesma syscall; D3/D6)
+// ---------------------------------------------------------------------------
+
+fn sys_task(cur: usize, op: usize, target: usize) {
+    match op {
+        FLAG_TASK_CREATE => {
+            if unsafe { CREATE_MASK } & (1 << cur) == 0 {
+                set_a0(cur, ST_DENIED);
+                return;
+            }
+            let Some(image) = (unsafe { TASK_IMAGE }) else {
+                set_a0(cur, ST_BAD);
+                return;
+            };
+            let Some(id) = (0..MAX_TASKS).find(|i| with_tcb(*i, |t| t.state == State::Free)) else {
+                set_a0(cur, ST_BUSY);
+                return;
+            };
+            let arg = with_tcb(cur, |t| t.tf.regs[A1]);
+            let prio = with_tcb(cur, |t| t.tf.regs[A2]).min(MAX_TASKS - 1);
+            let (pc, sp, arch) = image(id);
+            with_tcb(id, |t| {
+                *t = TaskControlBlock::new();
+                t.tf.pc = pc;
+                t.tf.regs[SP] = sp;
+                t.tf.regs[A0] = id;
+                t.tf.regs[A1] = arg;
+                t.arch = arch;
+                t.state = State::Ready;
+            });
+            unsafe { PRIO[id] = prio as u8 };
+            ready_on(id);
+            with_tcb(cur, |t| t.tf.regs[A0] = (id << 8) | ST_OK);
+        }
+        FLAG_TASK_KILL => {
+            if target >= MAX_TASKS || target == cur {
+                set_a0(cur, ST_BAD);
+            } else if unsafe { KILL_MASK[cur] } & (1 << target) == 0 {
+                set_a0(cur, ST_DENIED);
+            } else if matches!(with_tcb(target, |t| t.state), State::Free | State::Faulted | State::Dead) {
+                set_a0(cur, ST_DEAD);
+            } else {
+                reap(target, false);
+                set_a0(cur, ST_OK);
+            }
+        }
+        FLAG_TASK_YIELD => {
+            ready_off(cur);
+            unsafe { DEFER |= 1 << cur };
+        }
+        _ => reap(cur, false), // FLAG_TASK_EXIT: o trap cai direto no schedule()
     }
 }

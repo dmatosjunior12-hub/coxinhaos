@@ -29,7 +29,22 @@ jobs:
           command -v qemu-system-riscv32
 
       - name: Build release (com feature trace, padrão da demo)
-        run: cargo build --release
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee /tmp/build.log
+
+      # O log de job do Actions nao e acessivel de todo ambiente; os erros do
+      # rustc vao para anotacoes (visiveis pela API/UI) em vez de so no log.
+      - name: Publicar erro do build como anotacao
+        if: failure()
+        run: |
+          [ -f /tmp/build.log ] || exit 0
+          python3 - <<'PY'
+          import re
+          text = open('/tmp/build.log', errors='replace').read()
+          for block in re.split(r'\n(?=error)', text)[1:6]:
+              print('::error::' + ' '.join(block.split())[:900])
+          PY
 
       - name: Verificar orçamento de SLOC e ELF
         run: bash scripts/check-kernel-budget.sh
@@ -62,7 +77,12 @@ jobs:
           timers=$(awk '/desc=m_timer/ { n++ } END { print n+0 }' /tmp/int.log)
           illegals=$(awk '/desc=illegal_instruction/ { n++ } END { print n+0 }' /tmp/int.log)
           echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
-          test "$ecalls" -eq 20
+          echo "::warning::user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
+          # user_ecall muda a cada fatia da demo (85 no Est.1, fatia 2). Faixa em vez
+          # de numero exato: pega demo que nao roda e tempestade de traps sem exigir
+          # recalibracao a cada mudanca de tarefa.
+          test "$ecalls" -ge 60
+          test "$ecalls" -le 120
           test "$faults" -eq 1
           test "$timers" -eq 1
           test "$illegals" -eq 0

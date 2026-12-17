@@ -33,6 +33,18 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 * **Aceite**: W6/W7 na mesma prioridade relatam 6,7,6,7; a mutação que volta a escolher
   `READY[p].trailing_zeros()` puro dá 6,6,7,7 → linha `FALHA` no QEMU.
 
+## Estágio 1 — em andamento (fatia 3: YIELD e reciclagem)
+
+* **YIELD sem `DEFER`**: ceder a vez é só puxar o cursor para trás (`CURSOR[p] = cur`); a tarefa
+  continua pronta e o `pick()` escolhe o próximo id do mesmo nível (roda para o topo no fim).
+  Sozinha no nível, ela volta com `ST_OK` na hora. O bitmap `DEFER` e o caso especial dele no
+  `schedule()` saíram.
+* **Reciclagem de slot**: `CREATE` aceita slot `Dead` (fault continua fora) e o `with_tcb` já zera
+  o TCB; as capacidades são por id, então valem para o id reciclado.
+* **Aceite**: a tarefa criada com `JOB_YIELD` cede na entrada e a seguinte, que não cede, relata
+  primeiro; depois da morte do 5, a criação seguinte devolve o id 5 (reciclagem); com os 16 TCBs
+  ocupados, a criação seguinte → `ST_BUSY`.
+
 ## Como rodar
 
 ```bash

@@ -64,7 +64,7 @@ jobs:
       - name: Build release (producao, sem trace) — apenas compila, zero warnings
         run: cargo build --release --no-default-features
 
-      - name: Teste de mutacao do contexto (regressao A1: t0 deve ser restaurado)
+      - name: "Teste de mutacao do contexto (regressao A1: t0 deve ser restaurado)"
         run: |
           cp src/arch/riscv32.rs /tmp/riscv32.good.rs
           sed -i 's/4,5,6,7,8,9,11/4,6,7,8,9,11/' src/arch/riscv32.rs

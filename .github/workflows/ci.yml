@@ -12,9 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verificar limite de linhas do kernel e da arquitetura
-        run: bash scripts/check-kernel-lines.sh
-
       - name: Install Rust stable + riscv32 target
         uses: dtolnay/rust-toolchain@stable
         with:

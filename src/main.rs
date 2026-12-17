@@ -24,10 +24,13 @@ use core::ptr::{read_volatile, write_volatile};
 
 mod arch;
 mod kernel;
+mod platform;
 
-use arch::riscv32::{Riscv32, IRQ_MTI, MTIME, MTIMECMP, UART0};
+use arch::riscv32::Riscv32;
 use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
 use kernel::{FLAG_RECV, FLAG_SEND, FLAG_WAIT_IRQ, IPC_BLOCK_SIZE, NO_BLOCK, ST_DEAD};
+use platform::qemu_virt::{CLINT, IRQ_MTI, MTIME, MTIMECMP, TICKS_PER_MS, UART0};
+use platform::{CurrentPlatform, Platform};
 
 // ---------------------------------------------------------------------------
 // Fonte única das constantes do alvo (memory.x espelha os ASSERTs abaixo)
@@ -48,9 +51,6 @@ pub const TASK_TEST_DATA: usize = 0x8001_A000;
 pub const TASK_TEST_STACK: usize = 0x8001_B000;
 pub const IPC_POOL: usize = 0x8002_0000;
 pub const PAGE: usize = 0x1000;
-
-pub const CLINT: usize = 0x0200_0000;
-pub const TICKS_PER_MS: u32 = 10_000; // timebase 10 MHz do virt
 
 pub const TIMER: usize = 0;
 pub const UART: usize = 1;
@@ -177,7 +177,7 @@ pub mod console {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     console::fatal(0xDEAD, 0);
-    Riscv32::shutdown(false) // exit != 0: CI enxerga o panico
+    CurrentPlatform::shutdown(false) // exit != 0: CI enxerga o panico
 }
 
 // ---------------------------------------------------------------------------
@@ -209,6 +209,7 @@ _start:
 #[no_mangle]
 pub extern "C" fn coxinha_boot() -> ! {
     Riscv32::init_cpu();
+    CurrentPlatform::init();
     let timer_entry: extern "C" fn() -> ! = task_timer;
     let uart_entry: extern "C" fn() -> ! = task_uart;
     let app_entry: extern "C" fn() -> ! = task_app;
@@ -236,7 +237,7 @@ pub extern "C" fn coxinha_boot() -> ! {
     // test usa o bloco 2 para o relatorio
     if !kernel::grant_block(0, APP) || !kernel::grant_block(1, TIMER) || !kernel::grant_block(2, TEST) {
         console::fatal(0xBAD0, 0);
-        Riscv32::shutdown(false);
+        CurrentPlatform::shutdown(false);
     }
     console::boot();
     kernel::schedule()

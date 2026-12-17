@@ -2,7 +2,8 @@
 
 Roteiro de execução conforme o **Prompt Mestre v1.1** (§6). Cada estágio termina com:
 build limpo sem warnings, saída do QEMU determinística vs referência, `-d int` estável,
-teste de mutação do que foi adicionado, `docs/STATUS.md` atualizado e gate de linhas do núcleo.
+teste de mutação do que foi adicionado, `docs/STATUS.md` atualizado e gate de SLOC/ELF
+(separados; definições em `docs/STATUS.md`).
 
 > Estágio 0 já concluído (baseline v0.3, verificado no QEMU).
 

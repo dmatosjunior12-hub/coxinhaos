@@ -1,4 +1,4 @@
-//! CoxinhaOS — núcleo agnóstico de arquitetura (Rust puro, sem `asm!`, sem `alloc`).
+//! CoxinhaOS — núcleo sem `asm!` nem `alloc`, ligado ao backend selecionado no build.
 //!
 //! * **Priority = Task ID**: tarefa `i` tem prioridade `i` (0 = maior). O
 //!   escalonador inteiro é `READY.trailing_zeros()` — sem filas, sem `next`.
@@ -13,6 +13,7 @@
 
 use crate::arch::riscv32::Riscv32;
 use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
+use crate::platform::{CurrentPlatform, Platform};
 
 pub const MAX_TASKS: usize = 8;
 pub const IPC_BLOCKS: usize = 16;
@@ -169,7 +170,7 @@ pub fn schedule() -> ! {
         }
         let deadlock = is_deadlocked();
         crate::console::quiesce(deadlock);
-        Riscv32::shutdown(!deadlock); // M7: deadlock sai != 0; repouso sai 0
+        CurrentPlatform::shutdown(!deadlock); // M7: deadlock sai != 0; repouso sai 0
     }
 }
 
@@ -198,7 +199,7 @@ fn wake(irq: u8) -> bool {
 }
 
 fn handle_irq(irq: u8) {
-    Riscv32::ack_and_mask_irq(irq); // ANTI-TEMPESTADE: desarma antes de acordar
+    CurrentPlatform::ack_and_mask_irq(irq); // ANTI-TEMPESTADE: desarma antes de acordar
     if !wake(irq) { unsafe { IRQ_LATCH |= 1 << irq } }
 }
 
@@ -210,7 +211,7 @@ fn handle_irq(irq: u8) {
 pub extern "C" fn coxinha_trap(cause: usize, tval: usize, mpp: usize) -> ! {
     if mpp == 3 {
         crate::console::fatal(cause, tval); // trap em M-mode = bug do kernel
-        Riscv32::shutdown(false); // exit != 0: CI enxerga o panico
+        CurrentPlatform::shutdown(false); // exit != 0: CI enxerga o panico
     }
     let cur = unsafe { CUR as usize };
     if cause & (1 << 31) != 0 {

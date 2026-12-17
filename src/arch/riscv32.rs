@@ -1,7 +1,7 @@
 //! CoxinhaOS — backend RISC-V 32 (RV32IMAC, M-mode + U-mode, PMP NAPOT).
 //!
-//! TODO o `asm!` e o acesso a CSR do sistema moram aqui. O kernel enxerga
-//! apenas `trait Architecture`.
+//! O `asm!` e o acesso a CSR do sistema moram aqui. MMIO e controle de IRQ
+//! específicos do QEMU `virt` ficam em `platform::qemu_virt`.
 //!
 //! ## Trap sem pilha de kernel por tarefa
 //!
@@ -17,23 +17,9 @@
 //!   reexecutaria o mesmo `ecall` para sempre.
 //! * Sem tarefa pronta, o kernel dorme em `wfi` (M-mode, tickless); o
 //!   `wfi` acorda com `mip & mie != 0` e o poll seguinte captura a IRQ.
-//!   Antes de acordar o driver, `ack_and_mask_irq` grava `u64::MAX` em
-//!   `mtimecmp` e relê o registro (read-back) — anti-tempestade.
 
 use super::{ArchPmpConfig, Architecture, PMP_ENTRIES, PMP_R, PMP_W};
 use crate::kernel::{self, TaskControlBlock, IPC_BLOCK_SIZE, IPC_BLOCKS, MAX_TASKS};
-
-/// UART 16550 (QEMU virt) — MMIO direto do driver de UART em U-mode.
-pub const UART0: usize = 0x1000_0000;
-/// CLINT (QEMU virt): mtimecmp do hart 0 em 0x0200_4000 (u64), mtime 0x0200_BFF8.
-pub const MTIMECMP: *mut u32 = 0x0200_4000 as *mut u32;
-pub const MTIME: *const u32 = 0x0200_BFF8 as *const u32;
-/// PLIC e sifive_test (shutdown limpo).
-pub const PLIC: usize = 0x0C00_0000;
-const SIFIVE_TEST: *mut u32 = 0x0010_0000 as *mut u32;
-/// Causas de interrupção de máquina (mcause & 0x7fffffff) = IDs usados no WAIT_IRQ.
-pub const IRQ_MTI: u8 = 7;
-pub const IRQ_MEI: u8 = 11;
 
 /// NAPOT dos 16 blocos de 256 B do `.ipc_pool`, assado em tempo de compilação.
 const BLOCK_NAPOT: [u32; IPC_BLOCKS] = {
@@ -128,10 +114,6 @@ impl Architecture for Riscv32 {
             if misa & (1 << 18) != 0 {
                 core::arch::asm!("li t0, 2", "csrw scounteren, t0", out("t0") _);
             }
-            // Anti-loop de boot: mtimecmp reseta em 0 e mtime >= 0 -> MTIP
-            // ficaria grudado; desarma antes de qualquer coisa.
-            core::ptr::write_volatile(MTIMECMP.add(1), u32::MAX);
-            core::ptr::write_volatile(MTIMECMP, u32::MAX);
         }
     }
 
@@ -173,28 +155,6 @@ impl Architecture for Riscv32 {
         true
     }
 
-    fn ack_and_mask_irq(irq: u8) {
-        unsafe {
-            if irq == IRQ_MTI {
-                // ANTI-TEMPESTADE: mtimecmp = u64::MAX ANTES de acordar o
-                // driver; read-back garante que o disarm chegou ao CLINT.
-                core::ptr::write_volatile(MTIMECMP.add(1), u32::MAX);
-                core::ptr::write_volatile(MTIMECMP, u32::MAX);
-                while core::ptr::read_volatile(MTIMECMP) != u32::MAX {}
-            } else if irq == IRQ_MEI {
-                // PLIC (contexto 0 = hart0 M-mode): claim -> mascara a fonte
-                // -> complete. Caminho nao exercitado na demo (so MTI).
-                let claim = (PLIC + 0x20_0004) as *mut u32;
-                let en = (PLIC + 0x2000) as *mut u32;
-                let id = core::ptr::read_volatile(claim);
-                if id < 32 {
-                    core::ptr::write_volatile(en, core::ptr::read_volatile(en) & !(1 << id));
-                }
-                core::ptr::write_volatile(claim, id); // complete = mesma porta do claim
-            }
-        }
-    }
-
     fn wait_for_interrupt() {
         unsafe { core::arch::asm!("wfi") }
     }
@@ -212,12 +172,5 @@ impl Architecture for Riscv32 {
         }
         let pend = mip & mie;
         if pend == 0 { None } else { Some(pend.trailing_zeros() as u8) }
-    }
-
-    /// `ok=false` => FINISHER_FAIL (exit code != 0 no QEMU): CI enxerga pânico.
-    fn shutdown(ok: bool) -> ! {
-        let code = if ok { 0x5555 } else { (1 << 16) | 0x3333 };
-        unsafe { core::ptr::write_volatile(SIFIVE_TEST, code) };
-        loop {}
     }
 }

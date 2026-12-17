@@ -7,7 +7,7 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 | Item | Valor |
 |---|---|
 | Versão | 0.3.0 (Cargo.toml) |
-| Núcleo efetivo | **<N> SLOC** (`cloc`, kernel+arch+platform; N = valor impresso pelo gate). Os 503 do v0.3 eram kernel+arch, antes da separação de plataforma |
+| Núcleo efetivo | **519 SLOC** (`cloc`, kernel+arch+platform; N = valor impresso pelo gate). Os 503 do v0.3 eram kernel+arch, antes da separação de plataforma |
 | `src/arch/mod.rs` | 65 efetivas |
 | `src/arch/riscv32.rs` | 170 efetivas |
 | `src/kernel/mod.rs` | 268 efetivas |

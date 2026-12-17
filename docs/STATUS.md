@@ -73,8 +73,8 @@ cargo build --release --no-default-features
 
 ## Métricas e limites (não misturar)
 
-- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **950 SLOC** até o Estágio 2. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
-- **ELF release:** tamanho do arquivo em bytes, medido separadamente com `stat`; limite atual: **950 KiB**. O teto de **1150 KiB** do parecer aplica-se ao Estágio 3, não é uma contagem de linhas.
+- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **560 SLOC** (Estágio 0); o ROADMAP prevê 700 no Estágio 1 e 950 até o Estágio 2. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
+- **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual: **64 KiB**. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
 - **RAM/link:** os limites de regiões continuam sendo os `ASSERT`s de `memory.x` (janela M-mode e páginas de tarefa); eles não são substituídos pelos limites de SLOC ou ELF.
 
 O gate de CI em `scripts/check-kernel-budget.sh` mede SLOC e bytes em verificações distintas. Se um orçamento futuro mudar, atualize o script e este documento juntos, explicando a decisão.

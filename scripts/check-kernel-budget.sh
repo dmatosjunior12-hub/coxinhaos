@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Source budget (effective Rust lines) and release ELF size are separate gates.
-readonly source_limit=950
-readonly elf_limit_bytes=$((950 * 1024))
+# Tetos do ESTÁGIO ATUAL (Est. 0). Suba junto com o ROADMAP, no mesmo commit
+# (Est.1: 700 SLOC). O limite de ELF é o tamanho do ARQUIVO ELF, não flash.
+readonly source_limit=560
+readonly elf_limit_bytes=$((64 * 1024))
 readonly elf=target/riscv32imac-unknown-none-elf/release/coxinhaos
 
 if ! command -v cloc >/dev/null 2>&1; then

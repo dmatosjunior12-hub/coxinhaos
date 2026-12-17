@@ -57,10 +57,10 @@ jobs:
         run: |
           timeout 60 qemu-system-riscv32 -machine virt -nographic -bios none -d int -D /tmp/int.log \
             -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos >/dev/null 2>&1
-          ecalls=$(grep -c 'desc=user_ecall' /tmp/int.log)
-          faults=$(grep -c 'desc=fault_load' /tmp/int.log)
-          timers=$(grep -c 'desc=m_timer' /tmp/int.log)
-          illegals=$(grep -c 'desc=illegal_instruction' /tmp/int.log)
+          ecalls=$(awk '/desc=user_ecall/ { n++ } END { print n+0 }' /tmp/int.log)
+          faults=$(awk '/desc=fault_load/ { n++ } END { print n+0 }' /tmp/int.log)
+          timers=$(awk '/desc=m_timer/ { n++ } END { print n+0 }' /tmp/int.log)
+          illegals=$(awk '/desc=illegal_instruction/ { n++ } END { print n+0 }' /tmp/int.log)
           echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
           test "$ecalls" -eq 20
           test "$faults" -eq 1

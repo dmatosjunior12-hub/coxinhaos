@@ -22,6 +22,17 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 | Arquitetura alvo | QEMU `virt` RV32 (`riscv32imac-unknown-none-elf`) |
 | Licença | MIT |
 
+## Estágio 1 — em andamento (fatia 2: escalonador)
+
+* **Prioridade configurável**: `PRIO[id]` (0 = maior). No boot `prio = id`; `CREATE` lê a
+  prioridade do filho em `a2` (clamp 0..15) e ela vale para o filho, sem `SYS_TASK_PRIO`.
+* **Round-robin entre iguais, sem quantum**: `READY[p]` é o bitmap de cada nível,
+  `LEVELS.trailing_zeros()` dá o nível mais alto e `CURSOR[p]` roda dentro do nível
+  (`trailing_zeros` continua O(1)). A rotação acontece no evento de escalonamento
+  (bloqueio/wake/exit/yield); quantum exigiria MTIP em M-mode, fora do contrato D1/D3.
+* **Aceite**: W6/W7 na mesma prioridade relatam 6,7,6,7; a mutação que volta a escolher
+  `READY[p].trailing_zeros()` puro dá 6,6,7,7 → linha `FALHA` no QEMU.
+
 ## Como rodar
 
 ```bash
@@ -74,7 +85,7 @@ cargo build --release --no-default-features
 ## Métricas e limites (não misturar)
 
 - **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **560 SLOC** (Estágio 0); o ROADMAP prevê 700 no Estágio 1 e 950 até o Estágio 2. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
-- **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual: **64 KiB**. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
+- **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual do Estágio 1: **72 KiB**. O teto de 64 KiB era do Estágio 0 (4 tarefas); a fatia de tarefas em runtime mediu 66.192 bytes no build com `trace`, então o teto subiu junto com esta justificativa. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
 - **RAM/link:** os limites de regiões continuam sendo os `ASSERT`s de `memory.x` (janela M-mode e páginas de tarefa); eles não são substituídos pelos limites de SLOC ou ELF.
 
 O gate de CI em `scripts/check-kernel-budget.sh` mede SLOC e bytes em verificações distintas. Se um orçamento futuro mudar, atualize o script e este documento juntos, explicando a decisão.

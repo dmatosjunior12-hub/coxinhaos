@@ -1,12 +1,13 @@
 //! CoxinhaOS — núcleo sem `asm!` nem `alloc`, ligado ao backend selecionado no build.
 //!
-//! * **Priority = Task ID**: tarefa `i` tem prioridade `i` (0 = maior). O
-//!   escalonador inteiro é `READY.trailing_zeros()` — sem filas, sem `next`.
+//! * **Prioridade por nível**: cada tarefa tem prioridade própria (`PRIO`);
+//!   `READY[p]` é o bitmap do nível p e `LEVELS.trailing_zeros()` dá o nível
+//!   mais alto. Dentro do nível, um cursor roda em round-robin (sem quantum).
 //! * **Stackless**: bloquear = gravar um `Op` (1 byte) no TCB e sair; o
 //!   kernel nunca suspende função no meio.
 //! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ`.
-//! * **Direct Process Switch** só quando nenhuma tarefa de prioridade maior
-//!   está pronta (sem inversão de prioridade): `higher = READY & ((1<<dst)-1)`.
+//! * **Direct Process Switch** só quando nenhum nível de prioridade maior tem
+//!   tarefa pronta: `LEVELS & ((1 << PRIO[dst]) - 1) == 0`.
 //! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
 //!   `IRQ_MASK[t]` (quais IRQs `t` pode esperar). Sem máscara → `ST_DENIED`.
 //! * **Caixa de entrada de 1 slot**: cheia → `ST_BUSY` (nada é transferido).
@@ -80,8 +81,15 @@ const _: () = {
 };
 
 static mut TCB_TABLE: [TaskControlBlock; MAX_TASKS] = [const { TaskControlBlock::new() }; MAX_TASKS];
-static mut READY: u32 = 0;
-/// Tarefas que cederam a vez (YIELD): voltam quando READY esvazia.
+/// Prioridade efetiva por tarefa (0 = maior). No boot, prio = id.
+static mut PRIO: [u8; MAX_TASKS] = [0; MAX_TASKS];
+/// READY[p] = bitmap das tarefas prontas no nível de prioridade p.
+static mut READY: [u16; MAX_TASKS] = [0; MAX_TASKS];
+/// Bit p ligado = nível p tem pelo menos uma tarefa pronta.
+static mut LEVELS: u32 = 0;
+/// Último id despachado em cada nível — é o cursor do round-robin.
+static mut CURSOR: [u8; MAX_TASKS] = [0; MAX_TASKS];
+/// Tarefas que cederam a vez (YIELD): voltam quando não sobra ninguém pronto.
 static mut DEFER: u32 = 0;
 static mut CUR: u8 = 0;
 static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
@@ -104,8 +112,35 @@ pub fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
     unsafe { f(&mut *tcb(i)) }
 }
 
-fn ready_on(i: usize) { unsafe { READY |= 1 << i } }
-fn ready_off(i: usize) { unsafe { READY &= !(1 << i) } }
+fn ready_on(i: usize) {
+    unsafe {
+        let p = PRIO[i] as usize;
+        READY[p] |= 1 << i;
+        LEVELS |= 1 << p;
+    }
+}
+fn ready_off(i: usize) {
+    unsafe {
+        let p = PRIO[i] as usize;
+        READY[p] &= !(1 << i);
+        if READY[p] == 0 { LEVELS &= !(1 << p); }
+    }
+}
+
+/// Próxima tarefa: prioridade mais alta e, dentro dela, rotação pelo cursor
+/// (round-robin entre iguais, sem quantum: a rotação acontece no evento de
+/// escalonamento). `trailing_zeros` continua sendo O(1).
+fn pick() -> Option<usize> {
+    let levels = unsafe { LEVELS };
+    if levels == 0 { return None; }
+    let p = levels.trailing_zeros() as usize;
+    let bm = unsafe { READY[p] } as u32;
+    let cur = unsafe { CURSOR[p] } as u32;
+    let after = bm & !((1u32 << (cur + 1)) - 1); // ids depois do último despachado
+    let next = (if after != 0 { after } else { bm }).trailing_zeros() as usize;
+    unsafe { CURSOR[p] = next as u8 };
+    Some(next)
+}
 fn set_a0(cur: usize, status: usize) {
     with_tcb(cur, |t| t.tf.regs[A0] = ((NO_OWNER as usize) << 8) | status)
 }
@@ -141,6 +176,7 @@ pub fn spawn(id: usize, pc: usize, sp: usize, arch: ArchPmpConfig) {
         t.arch = arch;
         t.state = State::Ready;
     });
+    unsafe { PRIO[id] = id as u8 };
     ready_on(id);
 }
 
@@ -166,7 +202,7 @@ pub fn grant_kill(from: usize, to: usize) { unsafe { KILL_MASK[from] |= 1 << to 
 pub fn set_task_image(f: TaskImage) { unsafe { TASK_IMAGE = Some(f) } }
 
 // ---------------------------------------------------------------------------
-// Escalonador: ready_bitmap.trailing_zeros() — Priority = Task ID
+// Escalonador: nível mais alto (LEVELS) + cursor round-robin dentro do nível
 // ---------------------------------------------------------------------------
 
 /// Dispatch. Com `MIE=0` o kernel nunca e preemptido: IRQ e observada por
@@ -178,17 +214,18 @@ pub fn schedule() -> ! {
             handle_irq(irq);
             continue;
         }
-        let mut r = unsafe { READY };
-        if r == 0 && unsafe { DEFER } != 0 {
+        if unsafe { LEVELS } == 0 && unsafe { DEFER } != 0 {
             // YIELD: sem ninguém pronto, os deferidos voltam com ST_OK.
-            r = unsafe { DEFER };
-            unsafe { READY = r; DEFER = 0; }
+            let deferred = unsafe { DEFER };
+            unsafe { DEFER = 0 };
             for i in 0..MAX_TASKS {
-                if r & (1 << i) != 0 { set_a0(i, ((NO_OWNER as usize) << 8) | ST_OK); }
+                if deferred & (1 << i) != 0 {
+                    set_a0(i, ((NO_OWNER as usize) << 8) | ST_OK);
+                    ready_on(i);
+                }
             }
         }
-        if r != 0 {
-            let next = r.trailing_zeros() as usize;
+        if let Some(next) = pick() {
             unsafe { CUR = next as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(next) });
         }
@@ -379,7 +416,7 @@ fn sys_ipc(cur: usize) {
         with_tcb(cur, |t| t.tf.regs[A0] = ((target as usize) << 8) | ST_OK);
         if flags & FLAG_RECV != 0 { block(cur, Op::RecvReply(target as u8)) } // chamada sincrona
         // DIRECT PROCESS SWITCH so se ninguem de prioridade maior esta pronto.
-        if waiting && unsafe { READY } & ((1u32 << target) - 1) == 0 {
+        if waiting && unsafe { LEVELS & ((1u32 << PRIO[target] as u32) - 1) } == 0 {
             unsafe { CUR = target as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(target) });
         }
@@ -418,6 +455,7 @@ fn sys_task(cur: usize, op: usize, target: usize) {
                 return;
             };
             let arg = with_tcb(cur, |t| t.tf.regs[A1]);
+            let prio = with_tcb(cur, |t| t.tf.regs[A2]).min(MAX_TASKS - 1);
             let (pc, sp, arch) = image(id);
             with_tcb(id, |t| {
                 *t = TaskControlBlock::new();
@@ -428,6 +466,7 @@ fn sys_task(cur: usize, op: usize, target: usize) {
                 t.arch = arch;
                 t.state = State::Ready;
             });
+            unsafe { PRIO[id] = prio as u8 };
             ready_on(id);
             with_tcb(cur, |t| t.tf.regs[A0] = (id << 8) | ST_OK);
         }

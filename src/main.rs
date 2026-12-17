@@ -69,6 +69,9 @@ pub const SUP: usize = 4;
 // arg da tarefa criada em runtime (vai em a1 e volta como a1 no worker)
 pub const JOB_REPORT: usize = 0;
 pub const JOB_SPIN: usize = 1;
+pub const JOB_LOOP2: usize = 2; // duas rodadas: usado no teste de round-robin
+// prioridade das tarefas de runtime (0 = maior; o supervisor é 4)
+pub const PRIO_WORKER: usize = 8;
 
 // protocolo do driver de timer (a1)
 pub const REQ_DELAY: usize = 0;
@@ -115,7 +118,7 @@ fn worker_image(id: usize) -> (usize, usize, ArchPmpConfig) {
     let pmp = ArchPmpConfig::EMPTY
         .region(0, TASK_WORKER_TEXT, PAGE, PMP_R | PMP_X)
         .region(1, stack, PAGE, PMP_R | PMP_W);
-    (task_worker as usize, stack + PAGE, pmp)
+    (task_worker as *const () as usize, stack + PAGE, pmp)
 }
 
 // ---------------------------------------------------------------------------
@@ -514,9 +517,9 @@ pub extern "C" fn task_test() -> ! {
 // ---------------------------------------------------------------------------
 
 #[unsafe(link_section = ".task_sup.data")]
-static SUP_OK: [u8; 96] = *b"[stage1] 11 criadas em runtime (16 TCBs); yield, kill, exit e sonda ST_DEAD ok; 12a -> ST_BUSY\n\0";
+static SUP_OK: [u8; 83] = *b"[stage1] 11 criadas; RR 6,7,6,7 ok; kill, exit e sonda ST_DEAD ok; 12a -> ST_BUSY\n\0";
 #[unsafe(link_section = ".task_sup.data")]
-static SUP_FAIL: [u8; 48] = *b"[stage1] FALHA em create/yield/kill/exit/probe\n\0";
+static SUP_FAIL: [u8; 45] = *b"[stage1] FALHA em create/RR/kill/exit/probe\n\0";
 
 #[unsafe(link_section = ".task_sup.text")]
 #[no_mangle]
@@ -524,28 +527,39 @@ pub extern "C" fn task_sup() -> ! {
     unsafe {
         let mut ok = true;
         // W5 nasce, o supervisor cede a vez; W5 relata e fica esperando reply.
-        ok &= sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, 0, 0, 0, 0).0 == ((5 << 8) | ST_OK);
+        ok &= sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, PRIO_WORKER, 0, 0, 0).0 == ((5 << 8) | ST_OK);
         ok &= sys_call(FLAG_TASK_YIELD << 8, 0, 0, 0, 0, 0).0 & 0xFF == ST_OK;
         let (from, id, _, _, _, _) =
             sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
-        let from = from >> 8;
-        ok &= from == 5 && id == 5;
-        sys_call((FLAG_SEND << 8) | from, 0, 0, 0, 0, NO_BLOCK as usize); // reply: W5 sai
-        // W6..W15: nove relatam, W15 gira em loop até o KILL.
-        for k in 0..10 {
-            let job = if k == 9 { JOB_SPIN } else { JOB_REPORT };
-            ok &= sys_call(FLAG_TASK_CREATE << 8, job, 0, 0, 0, 0).0 == (((6 + k) << 8) | ST_OK);
+        ok &= (from >> 8) == 5 && id == 5;
+        sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize); // reply: W5 sai
+        // W6/W7 na MESMA prioridade, duas rodadas cada: o cursor deve dar 6,7,6,7.
+        for k in 0..2 {
+            ok &= sys_call(FLAG_TASK_CREATE << 8, JOB_LOOP2, PRIO_WORKER, 0, 0, 0).0
+                == (((6 + k) << 8) | ST_OK);
         }
-        ok &= (sys_call((FLAG_TASK_KILL << 8) | 15, 0, 0, 0, 0, 0).0 & 0xFF) == ST_OK;
-        for _ in 0..9 {
+        for i in 0..4 {
             let (from, id, _, _, _, _) =
                 sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
-            ok &= (from >> 8) == id && (6..15).contains(&id);
+            ok &= (from >> 8) == id && id == (if i % 2 == 0 { 6 } else { 7 });
+            sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
+        }
+        // W8..W14 relatam uma vez; W15 gira em loop até o KILL.
+        for k in 0..8 {
+            let job = if k == 7 { JOB_SPIN } else { JOB_REPORT };
+            ok &= sys_call(FLAG_TASK_CREATE << 8, job, PRIO_WORKER, 0, 0, 0).0
+                == (((8 + k) << 8) | ST_OK);
+        }
+        ok &= (sys_call((FLAG_TASK_KILL << 8) | 15, 0, 0, 0, 0, 0).0 & 0xFF) == ST_OK;
+        for k in 0..7 {
+            let (from, id, _, _, _, _) =
+                sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+            ok &= (from >> 8) == id && id == (8 + k);
             sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
         }
         // W5 já saiu por EXIT: sonda devolve ST_DEAD. Tabela cheia: ST_BUSY.
         ok &= (sys_call((FLAG_SEND << 8) | 5, 0, 0, 0, 0, NO_BLOCK as usize).0 & 0xFF) == ST_DEAD;
-        ok &= (sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, 0, 0, 0, 0).0 & 0xFF) == ST_BUSY;
+        ok &= (sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, PRIO_WORKER, 0, 0, 0).0 & 0xFF) == ST_BUSY;
         put_block(3, if ok { SUP_OK.as_ptr() } else { SUP_FAIL.as_ptr() });
         sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
         sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, 0);
@@ -564,8 +578,11 @@ pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
         if job == JOB_SPIN {
             loop {}
         }
-        // relata ao supervisor (id no payload) e espera o reply para sair
-        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | SUP, id, job, 0, 0, NO_BLOCK as usize);
+        // relata ao supervisor (id no payload) e espera o reply da rodada
+        let rounds = if job == JOB_LOOP2 { 2 } else { 1 };
+        for _ in 0..rounds {
+            sys_call(((FLAG_SEND | FLAG_RECV) << 8) | SUP, id, job, 0, 0, NO_BLOCK as usize);
+        }
         sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, 0);
         loop {}
     }

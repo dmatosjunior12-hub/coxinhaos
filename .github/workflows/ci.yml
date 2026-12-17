@@ -82,7 +82,7 @@ jobs:
           # de numero exato: pega demo que nao roda e tempestade de traps sem exigir
           # recalibracao a cada mudanca de tarefa.
           test "$ecalls" -ge 60
-          test "$ecalls" -le 120
+          test "$ecalls" -le 250
           test "$faults" -eq 1
           test "$timers" -eq 1
           test "$illegals" -eq 0

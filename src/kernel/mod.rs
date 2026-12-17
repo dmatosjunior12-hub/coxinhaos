@@ -89,8 +89,6 @@ static mut READY: [u16; MAX_TASKS] = [0; MAX_TASKS];
 static mut LEVELS: u32 = 0;
 /// Último id despachado em cada nível — é o cursor do round-robin.
 static mut CURSOR: [u8; MAX_TASKS] = [0; MAX_TASKS];
-/// Tarefas que cederam a vez (YIELD): voltam quando não sobra ninguém pronto.
-static mut DEFER: u32 = 0;
 static mut CUR: u8 = 0;
 static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
 static mut IRQ_LATCH: u32 = 0;
@@ -214,17 +212,6 @@ pub fn schedule() -> ! {
             handle_irq(irq);
             continue;
         }
-        if unsafe { LEVELS } == 0 && unsafe { DEFER } != 0 {
-            // YIELD: sem ninguém pronto, os deferidos voltam com ST_OK.
-            let deferred = unsafe { DEFER };
-            unsafe { DEFER = 0 };
-            for i in 0..MAX_TASKS {
-                if deferred & (1 << i) != 0 {
-                    set_a0(i, ((NO_OWNER as usize) << 8) | ST_OK);
-                    ready_on(i);
-                }
-            }
-        }
         if let Some(next) = pick() {
             unsafe { CUR = next as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(next) });
@@ -301,13 +288,12 @@ pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
     crate::console::report_fault(id, cause, tval);
 }
 
-/// Tira a tarefa de cena (fault, EXIT ou KILL): fora do READY/DEFER, libera os
+/// Tira a tarefa de cena (fault, EXIT ou KILL): fora do READY, libera os
 /// blocos dela, acorda quem esperava reply com ST_DEAD e poda o IRQ_LATCH pelas
 /// capacidades que continuam vivas (M6).
 fn reap(id: usize, faulted: bool) {
     with_tcb(id, |t| { t.state = if faulted { State::Faulted } else { State::Dead }; t.op = Op::None; });
     ready_off(id);
-    unsafe { DEFER &= !(1 << id) };
     for i in 0..MAX_TASKS {
         if i != id && with_tcb(i, |o| o.op == Op::RecvReply(id as u8)) {
             wake_task(i, ((NO_OWNER as usize) << 8) | ST_DEAD);
@@ -450,7 +436,10 @@ fn sys_task(cur: usize, op: usize, target: usize) {
                 set_a0(cur, ST_BAD);
                 return;
             };
-            let Some(id) = (0..MAX_TASKS).find(|i| with_tcb(*i, |t| t.state == State::Free)) else {
+            // recicla slot de tarefa morta (Dead); Faulted fica de fora para a demo
+            let Some(id) = (0..MAX_TASKS)
+                .find(|i| with_tcb(*i, |t| matches!(t.state, State::Free | State::Dead)))
+            else {
                 set_a0(cur, ST_BUSY);
                 return;
             };
@@ -483,8 +472,10 @@ fn sys_task(cur: usize, op: usize, target: usize) {
             }
         }
         FLAG_TASK_YIELD => {
-            ready_off(cur);
-            unsafe { DEFER |= 1 << cur };
+            // Cede a vez dentro do nível: o cursor volta para o próprio id e o
+            // pick escolhe o próximo do nível (schedule() no fim do trap).
+            set_a0(cur, ST_OK);
+            unsafe { CURSOR[PRIO[cur] as usize] = cur as u8 };
         }
         _ => reap(cur, false), // FLAG_TASK_EXIT: o trap cai direto no schedule()
     }

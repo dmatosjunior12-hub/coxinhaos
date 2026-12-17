@@ -77,6 +77,7 @@ jobs:
           timers=$(awk '/desc=m_timer/ { n++ } END { print n+0 }' /tmp/int.log)
           illegals=$(awk '/desc=illegal_instruction/ { n++ } END { print n+0 }' /tmp/int.log)
           echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
+          echo "::warning::user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
           test "$ecalls" -eq 20
           test "$faults" -eq 1
           test "$timers" -eq 1

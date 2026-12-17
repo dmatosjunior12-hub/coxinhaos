@@ -30,7 +30,7 @@ Abaixo, `SYS_IPC` designa a syscall subjacente; `SYS_TASK_*`, `SYS_OBJ_*` e `SYS
 
 | FreeRTOS | CoxinhaOS |
 |---|---|
-| `0` = menor prioridade | `0` = maior prioridade (task ID 0 vence em `READY.trailing_zeros()`) |
+| `0` = menor prioridade | `0` = maior prioridade (nível mais alto vence; no mesmo nível o cursor alterna) |
 | `configMAX_PRIORITIES-1` = maior | maior ID numérico = menor prioridade efetiva |
 
 Regra de conversão (camada de compat):
@@ -65,7 +65,7 @@ Tabela: função pública (assinatura reimplementada) → syscall → notas.
 | `void vTaskStartScheduler(void)` | no-op | O escalonador do CoxinhaOS inicia no boot (`init_cpu` + primeiro `schedule`); existe para compatibilidade e não faz nada. |
 | `void taskENTER_CRITICAL(void)` / `void taskEXIT_CRITICAL(void)` | `SYS_IPC` | Entra/sai de seção crítica: máscara de IRQs locais (equivalente a `MIE=0` no kernel) e restaura; aninhável por contador por tarefa. |
 
-Limite do Perfil A: `MAX_TASKS = 16` tarefas simultâneas (planejamento; v0.3 atual usa `TCB_TABLE[8]`).
+Limite do Perfil A: `MAX_TASKS = 16` tarefas simultâneas (implementado: `TCB_TABLE[16]`, 11 criadas em runtime na demo).
 
 ---
 
@@ -117,6 +117,6 @@ Todos os objetos do Perfil B (filas, semáforos, mutex, grupos de evento) são a
 ## 8. Limites conhecidos
 
 - Sem heap/alocação dinâmica (`#![no_std]`, zero `alloc`): tudo estático.
-- `MAX_TASKS = 16` (planejado Est. 2+; v0.3 atual = 8).
-- Preempção só por IRQ de hardware; sem round-robin/quantum.
+- `MAX_TASKS = 16` (implementado no Estágio 1).
+- Preempção só por IRQ de hardware; round-robin entre iguais por cursor de evento, sem quantum.
 - Tickless: não há contador de ticks global no kernel; `xTaskGetTickCount` deriva do `mtime`.

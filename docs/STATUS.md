@@ -7,15 +7,15 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 | Item | Valor |
 |---|---|
 | Versão | 0.3.0 (Cargo.toml) |
-| Núcleo efetivo | **519 SLOC** (`cloc`, kernel+arch+platform). Os 503 do v0.3 eram kernel+arch, antes da separação de plataforma |
-| `src/arch/mod.rs` | 65 efetivas |
-| `src/arch/riscv32.rs` | 170 efetivas |
-| `src/kernel/mod.rs` | 268 efetivas |
-| `src/main.rs` | BSP + demo (4 tarefas U-mode), fora da contagem do núcleo |
+| Núcleo efetivo | **629 SLOC** (`cloc`, kernel+arch+platform). Os 503 do v0.3 eram kernel+arch, antes da separação de plataforma |
+| `src/arch/mod.rs` | 63 efetivas |
+| `src/arch/riscv32.rs` | 139 efetivas |
+| `src/kernel/mod.rs` | 379 efetivas |
+| `src/main.rs` | BSP + demo (5 tarefas de boot + 11 criadas em runtime), fora da contagem do núcleo |
 | Syscalls | 1 (`sys_ipc`: SEND / RECV / WAIT_IRQ) |
-| Tarefas U-mode | 4 (timer, uart, app, test) — mesmo ELF, partições separadas |
+| Tarefas U-mode | 5 de boot (timer, uart, app, test, supervisor) + 11 em runtime = 16 TCBs — mesmo ELF, partições separadas |
 | Isolamento | PMP NAPOT, 8 entradas/tarefa, assado em `const fn` |
-| Escalonador | `READY: u8` + `trailing_zeros()` (prioridade = id), O(1) |
+| Escalonador | `PRIO[16]` + `READY[16]`/`LEVELS` + cursor round-robin entre iguais, O(1) |
 | Clock | tickless, sem contador de ticks; `wfi` em M-mode até `mip & mie != 0` |
 | IPC | zero-copy, `.ipc_pool` = 16 blocos NAPOT de 256 B, posse PMP móvel |
 | Empacotamento | single-ELF particionado via `memory.x` (kernel + `.task_*` + `.ipc_pool`) |
@@ -84,8 +84,8 @@ cargo build --release --no-default-features
 
 ## Métricas e limites (não misturar)
 
-- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **560 SLOC** (Estágio 0); o ROADMAP prevê 700 no Estágio 1 e 950 até o Estágio 2. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
-- **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual do Estágio 1: **72 KiB**. O teto de 64 KiB era do Estágio 0 (4 tarefas); a fatia de tarefas em runtime mediu 66.192 bytes no build com `trace`, então o teto subiu junto com esta justificativa. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
+- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **700 SLOC** (Estágio 1; medido 629); o ROADMAP prevê 950 até o Estágio 2 e 1150 no Estágio 3. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
+- **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual do Estágio 1: **72 KiB**. O teto de 64 KiB era do Estágio 0 (4 tarefas); o Estágio 1 mediu 66.756 bytes no build com `trace` (fatia 2), então o teto subiu junto com esta justificativa. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
 - **RAM/link:** os limites de regiões continuam sendo os `ASSERT`s de `memory.x` (janela M-mode e páginas de tarefa); eles não são substituídos pelos limites de SLOC ou ELF.
 
 O gate de CI em `scripts/check-kernel-budget.sh` mede SLOC e bytes em verificações distintas. Se um orçamento futuro mudar, atualize o script e este documento juntos, explicando a decisão.

@@ -15,7 +15,7 @@ use crate::arch::riscv32::Riscv32;
 use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
 use crate::platform::{CurrentPlatform, Platform};
 
-pub const MAX_TASKS: usize = 8;
+pub const MAX_TASKS: usize = 16;
 pub const IPC_BLOCKS: usize = 16;
 pub const IPC_BLOCK_SIZE: usize = 256;
 pub const NO_BLOCK: u8 = 0xFF;
@@ -72,11 +72,11 @@ const _: () = {
 };
 
 static mut TCB_TABLE: [TaskControlBlock; MAX_TASKS] = [const { TaskControlBlock::new() }; MAX_TASKS];
-static mut READY: u8 = 0;
+static mut READY: u32 = 0;
 static mut CUR: u8 = 0;
 static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
 static mut IRQ_LATCH: u32 = 0;
-static mut SEND_MASK: [u8; MAX_TASKS] = [0; MAX_TASKS];
+static mut SEND_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut IRQ_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 
 #[inline(always)]
@@ -337,7 +337,7 @@ fn sys_ipc(cur: usize) {
         with_tcb(cur, |t| t.tf.regs[A0] = ((target as usize) << 8) | ST_OK);
         if flags & FLAG_RECV != 0 { block(cur, Op::RecvReply(target as u8)) } // chamada sincrona
         // DIRECT PROCESS SWITCH so se ninguem de prioridade maior esta pronto.
-        if waiting && unsafe { READY } & ((1u8 << target) - 1) == 0 {
+        if waiting && unsafe { READY } & ((1u32 << target) - 1) == 0 {
             unsafe { CUR = target as u8 };
             Riscv32::context_switch_to(unsafe { &*tcb(target) });
         }

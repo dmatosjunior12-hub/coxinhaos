@@ -21,7 +21,7 @@ O plano estende o CoxinhaOS com (i) uma camada de compatibilidade FreeRTOS (Perf
 | **D4 — Alvo ESP32-C6/C3** | O alvo concreto de silício é ESP32-C6 e ESP32-C3 (RISC-V RV32IMC); o QEMU `virt` continua como alvo de referência e CI. Portabilidade segue duas traits: `Architecture` (CPU: trap e PMP) e `Platform` (hardware: ack de IRQ e shutdown). `src/kernel/` depende só de `CurrentPlatform` e do backend selecionado. |
 | **D5 — Teto do ELF release** | ≤ 950 KiB (Est. 2, núcleo + Perfil A) e ≤ 1150 KiB (Est. 3, + Perfil B). É tamanho do arquivo ELF em bytes, não SLOC; o SLOC do núcleo tem orçamento separado em `docs/STATUS.md`. Orçamento de flash do binário de compat + runtime, validado no build de release (`opt-level=z`, LTO). |
 | **D6 — ABI atual preservada** | A syscall única `sys_ipc` (registradores `a0..a5`, status `OK/DEAD/BAD/BUSY/DENIED`, flags `SEND/RECV/WAIT_IRQ`) não muda. A camada FreeRTOS é multiplexada sobre ela. |
-| **D7 — MAX_TASKS = 16** | O kernel suporta até 16 tarefas simultâneas (v0.3 usa `TCB_TABLE[8]`; `READY` passa de `u8` para `u16` quando o limite subir). |
+| **D7 — MAX_TASKS = 16** | O kernel suporta até 16 tarefas simultâneas; implementado no Estágio 1 (`TCB_TABLE[16]`, `READY` é `[u16; 16]` por nível + `LEVELS: u32`). |
 | **D8 — Motor JS: QuickJS** | O motor JavaScript embarcado é QuickJS (pequeno, escrito em C, fácil de vincular); nada de V8/JerryScript/Espruino. |
 | **D9 — Launcher dos exemplos LVGL** | Existe um único launcher que carrega e executa os exemplos LVGL sobre a camada de compat; os exemplos LVGL não são vinculados diretamente no kernel. |
 

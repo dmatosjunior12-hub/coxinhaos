@@ -8,7 +8,7 @@ ESP32 (RISC-V) e RP2040/RP2350.
 
 ```
 $ cargo run --release
-[coxinhaos] boot ok | kernel M-mode @0x80000000 + 4 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless
+[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless
 [coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B
 [coxinhaos] PREEMPT task 3 interrompida em U-mode pela IRQ 7 (trap de hardware, MPP=U)
 [app] Ola do U-mode! Dormi 400 ms em tickless (wfi) e esta linha saiu do bloco zero-copy 0 (.ipc_pool, 256 B) direto na UART.
@@ -22,7 +22,7 @@ $ cargo run --release
 [coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo
 ```
 
-A demo inteira roda em **U-mode**: 4 tarefas isoladas por PMP que só falam por uma única syscall,
+A demo inteira roda em **U-mode**: 5 tarefas de boot (e 11 criadas em runtime) isoladas por PMP que só falam por uma única syscall,
 com capacidades estáticas (`SEND_MASK`/`IRQ_MASK`). A task 2 morre de propósito lendo `0x80000000`
 (RAM do kernel); o fault handler a remove do `ready_bitmap` e o resto do sistema — kernel, driver
 de timer, driver de UART e task de teste — continua vivo e termina o trabalho sozinho. A task 3 é
@@ -43,24 +43,24 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
  ───────────────┼───────────────┼────────────────┼────────────────┼─────────
  M-mode  ┌──────▼───────────────▼────────────────▼────────────────▼───────┐
          │  coxinha_trap → sys_ipc / handle_irq / fault handler          │
-         │  READY: u8  ──  next = READY.trailing_zeros()                 │
-         │  TCB_TABLE[8] (TrapFrame + PMP const-baked + Op 1 B)          │
+         │  LEVELS/READY[16] ── pick(): nível + cursor (RR, sem quantum) │
+         │  TCB_TABLE[16] (TrapFrame + PMP const-baked + Op 1 B)         │
          │  .ipc_pool: 16 blocos NAPOT de 256 B (posse móvel)            │
          └───────────────────────────────────────────────────────────────┘
 ```
 
 | Arquivo | Papel | Linhas efetivas |
 |---|---|---:|
-| `src/arch/mod.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture` | 65 |
-| `src/arch/riscv32.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, shutdown | 170 |
-| `src/kernel/mod.rs` | Núcleo agnóstico: escalonador, `sys_ipc`, capacidades, fault handler, IRQ, bloco zero-copy | 268 |
-| `src/main.rs` | Boot estático + as 4 tarefas U-mode (timer/uart/app/test) + console do kernel | 344 |
+| `src/arch/mod.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture` | 63 |
+| `src/arch/riscv32.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, shutdown | 139 |
+| `src/kernel/mod.rs` | Núcleo agnóstico: escalonador, `sys_ipc`, capacidades, fault handler, IRQ, bloco zero-copy | 379 |
+| `src/main.rs` | Boot estático + as 5 tarefas U-mode de boot (timer/uart/app/test/supervisor) + console do kernel | 449 |
 
-**Núcleo (arch + kernel): 503 linhas efetivas**, sem contar comentários e linhas em branco.
+**Núcleo (arch + kernel): 581 linhas efetivas**, sem contar comentários e linhas em branco.
 
 ### Contagem
 
-`arch/mod.rs` 65 · `arch/riscv32.rs` 170 · `kernel/mod.rs` 268 → **503 efetivas** (v0.1 tinha 414; v0.2 tinha 484).
+`arch/mod.rs` 63 · `arch/riscv32.rs` 139 · `kernel/mod.rs` 379 → **581 efetivas** (v0.1 tinha 414; v0.2 tinha 484).
 O crescimento (+70) é o preço da errata de revisão: capacidades estáticas (A4), anti-aliasing em
 `with_tcb` (M4), checagem de slot de bloco (M2), mailbox `ST_BUSY` (M1), `spawn` que zera o TCB
 (M3), disciplina `mscratch=0`/park de hart (M5), read-back de IRQ (M6), `shutdown(ok)` (A3) e
@@ -71,16 +71,19 @@ direct-switch sem inversão de prioridade (A2). Nada foi cortado em troca. O `sr
 
 ## 2. As sacadas de redução extrema (e as proteções)
 
-### 2.1 Priority = Task ID — sem listas encadeadas
+### 2.1 Prioridade por nível + cursor — sem listas encadeadas
 
-Cada tarefa tem ID fixo `0..7` (0 = maior prioridade). **Não existe `next`/`prev`, nem fila.**
-O escalonador inteiro é:
+Cada tarefa tem `PRIO[t]` (0 = maior prioridade; no boot `prio = id`). **Não existe
+`next`/`prev`, nem fila.** O nível mais alto vence e, dentro dele, um cursor rotaciona:
 
 ```rust
-let next = READY.trailing_zeros() as usize;   // ready_bitmap: u8
+let p = LEVELS.trailing_zeros() as usize;   // nível mais alto com tarefa pronta
+let bm = READY[p] as u32;                   // bitmap das tarefas prontas no nível p
+let after = bm & !((1 << (CURSOR[p] + 1)) - 1);  // ids depois do último despachado
+let next = (if after != 0 { after } else { bm }).trailing_zeros();  // senão, volta ao topo
 ```
 
-Um único `u8` decide tudo; bloquear/acordar é mexer em um bit.
+Cada nível é um bitmap de 16 bits; bloquear/acordar é mexer em um bit e o cursor só rotaciona no evento de escalonamento.
 
 ### 2.2 Tickless com desarme automático de IRQ (blindagem anti-tempestade)
 
@@ -216,8 +219,8 @@ coxinhaos/
 ├── src/
 │   ├── arch/mod.rs       # TrapFrame, ArchPmpConfig (const fn NAPOT), trait Architecture
 │   ├── arch/riscv32.rs   # _trap_vector, _arch_switch_to, PMP/mret/wfi (todo o asm + CSRs)
-│   ├── kernel/mod.rs     # TCB_TABLE[8], READY: u8, sys_ipc, escalonador, fault handler
-│   └── main.rs           # boot estático + 4 tarefas U-mode (timer/UART/app/test) + console
+│   ├── kernel/mod.rs     # TCB_TABLE[16], PRIO/READY[16]/LEVELS/CURSOR, sys_ipc, fault handler
+│   └── main.rs           # boot estático + 5 tarefas U-mode (timer/UART/app/test/supervisor) + console
 └── docs/
     ├── ARQUITETURA.md    # diagramas de tempo, mapa de memória e decisões de projeto
     └── saida_esperada.txt # saída de referência do QEMU (verificada no CI manual)

@@ -2,7 +2,7 @@
 
 > Microkernel RTOS extremo em Rust `#![no_std]` (zero `alloc`), RV32 M-mode + U-mode,
 > isolamento por PMP NAPOT assado em `const fn`, uma única syscall (`sys_ipc`),
-> escalonador `ready_bitmap.trailing_zeros()`, tickless com `wfi` e fault handler
+> escalonador por níveis (`LEVELS` + cursor round-robin), tickless com `wfi` e fault handler
 > que isola e mata só a tarefa culpada.
 
 ---
@@ -11,9 +11,10 @@
 
 ```
                           ┌───────────────────────────────┐
-  U-mode                  │  4 tarefas (mesmo ELF)        │
+  U-mode                  │ 5 tarefas de boot (mesmo ELF) │
                           │  task0 timer · task1 uart     │
-                          │  task2 app                    │
+                          │ task2 app · task3 test        │
+                          │ task4 supervisor              │
                           └───────────────┬───────────────┘
                                           │ ecall (sys_ipc) / faults / IRQs
                           ┌───────────────▼───────────────┐
@@ -23,7 +24,7 @@
                           │   └─ fault   → handle_task_   │
                           │                fault          │
                           │  schedule():                  │
-                          │   READY.trailing_zeros()      │
+                          │  LEVELS.trailing_zeros()      │
                           │   ├─ ready?  → switch_to      │
                           │   ├─ waiter? → wfi (M-mode)   │
                           │   └─ nada    → shutdown       │
@@ -42,7 +43,7 @@ Propriedades centrais:
 |---|---|
 | Isolamento entre tarefas | PMP NAPOT por tarefa, recarregado em cada troca de contexto |
 | Isolamento kernel↔tarefa | nenhuma entrada PMP cobre `0x80000000..0x80010000` em U-mode |
-| Escalonamento O(1) | `READY: u8`, `trailing_zeros()` (prioridade = id) |
+| Escalonamento O(1) | `LEVELS.trailing_zeros()` (nível mais alto) + cursor round-robin entre iguais |
 | Kernel sem pilha por tarefa | TrapFrame vive no TCB; pilha única `KERNEL_STACK` 4 KiB |
 | Kernel sem bloqueio interno | `Op` de 1 byte no TCB (continuação stackless) |
 | Tickless | sem tick, sem contador: `wfi` no M-mode até `mip & mie != 0` |
@@ -119,7 +120,10 @@ mutável da configuração PMP const-assada (o kernel a altera só em
 
 ```rust
 static mut TCB_TABLE: [TaskControlBlock; 8];
-static mut READY: u8;                    // bit i = tarefa i pronta
+static mut PRIO: [u8; 16];               // prioridade efetiva (0 = maior)
+static mut READY: [u16; 16];             // READY[p] = bitmap do nível p
+static mut LEVELS: u32;                  // bit p = nível p tem tarefa pronta
+static mut CURSOR: [u8; 16];             // último id despachado em cada nível
 static mut CUR: u8;                      // tarefa ativa
 static mut BLOCK_OWNER: [u8; 16];        // 0xFF = livre
 static mut IRQ_LATCH: u32;               // IRQs chegadas antes de um WAIT_IRQ

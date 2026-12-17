@@ -4,5 +4,6 @@ target = "riscv32imac-unknown-none-elf"
 [target.riscv32imac-unknown-none-elf]
 rustflags = [
   "-C", "link-arg=-Tmemory.x",
+  "-D", "warnings",
 ]
 runner = "qemu-system-riscv32 -machine virt -nographic -bios none -kernel"

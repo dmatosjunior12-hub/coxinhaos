@@ -23,7 +23,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc cloc
 
       - name: Build release (com feature trace, padrão da demo)
-        run: RUSTFLAGS="-D warnings" cargo build --release
+        run: cargo build --release
 
       - name: Verificar orçamento de SLOC e ELF
         run: bash scripts/check-kernel-budget.sh
@@ -62,7 +62,7 @@ jobs:
           test "$illegals" -eq 0
 
       - name: Build release (producao, sem trace) — apenas compila, zero warnings
-        run: RUSTFLAGS="-D warnings" cargo build --release --no-default-features
+        run: cargo build --release --no-default-features
 
       - name: Teste de mutacao do contexto (regressao A1: t0 deve ser restaurado)
         run: |

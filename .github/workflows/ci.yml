@@ -20,7 +20,13 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install QEMU and source metric tool
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc cloc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-misc cloc
+          if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq qemu-system-riscv
+          fi
+          command -v qemu-system-riscv32
 
       - name: Build release (com feature trace, padrão da demo)
         run: cargo build --release

@@ -334,7 +334,7 @@ arbitrário nunca entra em PMP — a tarefa só pode nomear blocos 0..15.
 4. ELF inspecionado: `.task_timer.text=0x80010000` (226 B), `.task_uart.text=0x80013000` (108 B),
    `.task_app.text=0x80016000` (114 B), `.task_test.text=0x80019000` (158 B),
    `.ipc_pool=0x80030000` (4096 B).
-5. O binário inteiro tem ~47 KiB (sem `alloc`, sem libc, zero dependências).
+5. O binário inteiro tem ~67 KiB (68172 B, sem `alloc`, sem libc, zero dependências).
 6. Testes de mutação (em cópias descartáveis, cada bug reintroduzido deve falhar):
    A1 sem restauração de `t0` → `[test] FALHA: t0 foi corrompido durante a preempcao!`;
    A3 `shutdown(false)` → exit code 1; A4 sem `APP→TIMER` → app recebe `ST_DENIED`.

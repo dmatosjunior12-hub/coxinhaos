@@ -19,11 +19,11 @@ $ cargo run --release
 [test] preempcao de hardware no meio do loop quente: t0 preservado (ok)
 [timer->uart] watchdog: a task 2 morreu no PMP fault e o sistema SEGUE VIVO: timer, uart e kernel ok!
 
-[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo
+[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum prazo pendente, nenhuma task esperando reply: sistema em repouso -> shutdown limpo
 ```
 
 A demo inteira roda em **U-mode**: 5 tarefas de boot (e 11 criadas em runtime) isoladas por PMP que só falam por uma única syscall,
-com capacidades estáticas (`SEND_MASK`/`IRQ_MASK`). A task 2 morre de propósito lendo `0x80000000`
+com capacidades estáticas (`SEND_MASK`). A task 2 morre de propósito lendo `0x80000000`
 (RAM do kernel); o fault handler a remove do `ready_bitmap` e o resto do sistema — kernel, driver
 de timer, driver de UART e task de teste — continua vivo e termina o trabalho sozinho. A task 3 é
 um teste de regressão vivo: um loop quente com um padrão preso em `t0` é **preemptado de verdade**
@@ -87,19 +87,14 @@ Cada nível é um bitmap de 16 bits; bloquear/acordar é mexer em um bit e o cur
 
 ### 2.2 Tickless com desarme automático de IRQ (blindagem anti-tempestade)
 
-O kernel **não tem contador de ticks nem fila de sono**. Quem conhece o hardware de timer é a
-task 0 (driver em U-mode, MMIO direto no CLINT). O ciclo é:
-
-1. task 0 escreve `mtimecmp = mtime + ms` (MMIO em U-mode) e chama `sys_ipc(WAIT_IRQ, 7)`;
-2. não há nada runnable → o kernel executa **`wfi` em M-mode** (CPU dorme de verdade; zero ticks);
-3. o CLINT levanta MTIP → `wfi` acorda → o poll `mip & mie` captura a IRQ;
-4. **antes de acordar o driver**, `ack_and_mask_irq(7)` grava `u64::MAX` em `mtimecmp`
-   (hi primeiro, depois lo — ordem segura do CLINT em RV32). Sem isso, `mtime >= mtimecmp`
-   continuaria verdadeiro e a CPU reentraria em interrupção para sempre;
-5. só então o driver é acordado com `a0 = ST_OK` e o `ecall` retorna.
-
-Se a IRQ chegar **antes** do `WAIT_IRQ` (corrida real de hardware), ela é registrada em
-`IRQ_LATCH`; o `sys_ipc(WAIT_IRQ)` consome o latch e retorna na hora. Nada de IRQ perdida.
+O kernel **não tem contador de ticks nem fila de sono**. O relógio é gerenciado pelo kernel
+via syscall `SLEEP(ms)`: o chamador calcula `mtime + ms × TICKS_PER_MS`, grava o prazo numa
+fila estática de 8 slots, bloqueia e o kernel arma `mtimecmp` só no menor prazo pendente. Se
+não houver nada runnable, o kernel executa **`wfi` em M-mode** (CPU dorme de verdade; zero ticks).
+Quando o prazo vence, o CLINT levanta MTIP, `wfi` acorda, o poll `mip & mie` captura a IRQ, o
+kernel desarma `mtimecmp` (`u64::MAX`, hi primeiro depois lo) e acorda todas as tarefas cujo
+prazo já venceu. Não existe `WAIT_IRQ`, nem `IRQ_LATCH`, nem driver de timer em U-mode — o CLINT
+é acessado apenas pelo kernel em M-mode.
 
 ### 2.3 Single Kernel Stack, indexada por core
 
@@ -114,14 +109,14 @@ nunca cresce: todo trap recomeça do topo.
 O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` de 1 byte no TCB:
 
 ```rust
-enum Op { None, RecvReply(u8), WaitIrq(u8) }   // RecvReply(0xFF) = RECV de qualquer um
+enum Op { None, RecvReply(u8), Sleep }   // RecvReply(0xFF) = RECV de qualquer um
 ```
 
 …e voltar ao laço de despacho. Não há `sleep()`, `yield()` nem continuação de pilha.
 
 ### 2.5 Uma única syscall (`sys_ipc`) + `mepc += 4`
 
-Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`, `WAIT_IRQ=4`.
+Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`, `SLEEP=256`.
 No trap de `ecall` de U-mode (`mcause == 8`) o kernel **soma 4 ao pc salvo antes de retornar**
 (`tcb(cur).tf.pc += 4`), senão a tarefa reexecutaria o mesmo `ecall` infinitamente.
 
@@ -148,7 +143,7 @@ juntos formam a chamada síncrona (pedido + espera de reply); `SEND` puro devolv
 
 ### 2.8 Janela zero-copy alinhada em bloco fixo (blindagem PMP/MPU)
 
-Nada de ponteiro arbitrário de pilha. O `.ipc_pool` é uma região de 4 KiB em `0x80020000`
+Nada de ponteiro arbitrário de pilha. O `.ipc_pool` é uma região de 4 KiB em `0x80030000`
 dividida em **16 blocos NAPOT de 256 B** — o alinhamento é garantido pelo linker (`ASSERT`) e
 as máscaras NAPOT são assadas em `const fn`. A tarefa escreve no bloco e passa **só o índice**
 em `a5`; o kernel valida a posse (`BLOCK_OWNER[16]`) e **move a permissão PMP** do bloco de
@@ -183,12 +178,16 @@ Sem ELF loader. O `memory.x` separa kernel e tarefas no mesmo binário, em parti
 0x80010000  .task_timer  text 4K · data 4K · stack 4K
 0x80013000  .task_uart   text 4K · data 4K · stack 4K
 0x80016000  .task_app    text 4K · data 4K · stack 4K
-0x80020000  .ipc_pool    16 blocos NAPOT de 256 B
+0x80019000  .task_test   text 4K · data 4K · stack 4K
+0x8001C000  .task_sup    text 4K · data 4K · stack 4K
+0x8001F000  .task_worker text 4K
+0x80020000  .task_stacks 16 pilhas de 4 KiB por ID
+0x80030000  .ipc_pool    16 blocos NAPOT de 256 B
 ```
 
-Cada driver recebe o MMIO físico do seu periférico direto na região PMP estática: task 0 →
-CLINT `0x02000000` (64 KiB), task 1 → UART0 `0x10000000` (4 KiB). A task 2 (app) não tem MMIO
-nenhum — não teria como tocar hardware mesmo que quisesse.
+Cada driver recebe o MMIO físico do seu periférico direto na região PMP estática: task 1 →
+UART0 `0x10000000` (4 KiB). O CLINT é acessado apenas pelo kernel em M-mode (timer via `SLEEP`).
+A task 2 (app) não tem MMIO nenhum — não teria como tocar hardware mesmo que quisesse.
 
 ---
 
@@ -283,7 +282,7 @@ qemu-system-riscv32 -machine virt -nographic -bios none -d int -D /tmp/int.log \
 grep 'desc=' /tmp/int.log | sed 's/.*desc=//' | sort | uniq -c
 # 1 fault_load   (o fault intencional da task 2)
 # 1 m_timer      (async:1 — a preempção de hardware da task 3, MPP=U)
-# 20 user_ecall  (as chamadas IPC + a sonda do timer ao cliente no watchdog; ZERO interrupções em loop, ZERO illegal_instruction)
+# 213 user_ecall  (as chamadas IPC; ZERO interrupções em loop, ZERO illegal_instruction)
 ```
 
 ---
@@ -340,13 +339,11 @@ despacho.
 * Caixa de entrada de **1 slot** por tarefa (o último `SEND` pendente sobrescreve; caixa cheia → `ST_BUSY`).
 * Sem SMP: `TCB_TABLE` e `READY` são globais; o desenho do `_trap_vector` já isola a pilha por
   core via `_kernel_stack_top` (trocável por um array indexado por `mhartid`).
-* Preempção só por IRQ de hardware (temporizador/PLIC), armada pela própria tarefa via
-  `WAIT_IRQ`; não há tick nem quantum. Tarefas cooperam via `sys_ipc`.
-* `IRQ_LATCH` é global (um bit por IRQ, não por tarefa); o `IRQ_MASK` de capacidade limita
-  quem pode esperar cada IRQ, e no fault da task o latch é mascarado pelas capacidades vivas.
-* Sem reply-cap implícito (N5): as capacidades `SEND_MASK`/`IRQ_MASK` são estáticas e
-  simétricas por par; um servidor pode enviar mensagem não solicitada a quem tem grant.
-  Modelo mais estrito (só responder a quem está em `RecvReply`) fica como trabalho futuro.
+* Preempção só por IRQ de hardware (temporizador/PLIC), gerenciada pelo kernel em M-mode via
+  `SLEEP`; não há tick nem quantum. Tarefas cooperam via `sys_ipc`.
+* Sem reply-cap implícito (N5): as capacidades `SEND_MASK` são estáticas e simétricas por par;
+  um servidor pode enviar mensagem não solicitada a quem tem grant. Modelo mais estrito (só
+  responder a quem está em `RecvReply`) fica como trabalho futuro.
 * A linha `PREEMPT` de trace é UART polled em M-mode (feature `trace`, default para a demo);
   em produção use `--no-default-features` (N2).
 
@@ -440,9 +437,9 @@ texto `FALHA` no stdout (quem decide é o diff contra `saida_esperada.txt`).
 | 1 | `cargo build --release` limpo, sem warnings | ✅ |
 | 2 | `qemu-system-riscv32 ... -kernel ...` sai com código 0 (~1,2 s) | ✅ |
 | 3 | Saída idêntica a `docs/saida_esperada.txt` (2 execuções, determinístico) | ✅ |
-| 4 | `-d int`: 20 `user_ecall` + 1 `fault_load` + **1 `m_timer` async (a preempção)**; zero `illegal_instruction`, zero IRQ em loop | ✅ |
+| 4 | `-d int`: 213 `user_ecall` + 1 `fault_load` + **1 `m_timer` async (a preempção)**; zero `illegal_instruction`, zero IRQ em loop | ✅ |
 | 5 | Blocos `.task_*` nos endereços exatos (ELF: `.task_timer.text@0x80010000`, `.task_uart.text@0x80013000`, `.task_app.text@0x80016000`, `.task_test.text@0x80019000`) | ✅ |
-| 6 | `ASSERT`s do linker: partições ≤ 4 KiB, `ipc_pool` = 4 KiB em `0x80020000`, `ADDR(.task_*.text)` fixo | ✅ |
+| 6 | `ASSERT`s do linker: partições ≤ 4 KiB, `ipc_pool` = 4 KiB em `0x80030000`, `ADDR(.task_*.text)` fixo | ✅ |
 | 7 | `const fn napot` quebra o build para região torta (validado com região de 3000 B) | ✅ |
 | 8 | **Regressão A1**: com `t0` fora do `.irp` de restauração, a task 3 reporta `FALHA`; restaurado, `(ok)` | ✅ |
 | 9 | **A3**: `shutdown(false)` → QEMU sai com código 1 (CI detecta pânico) | ✅ |

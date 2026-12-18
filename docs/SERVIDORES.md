@@ -7,8 +7,7 @@
 
 ## 1. Propósito
 
-O kernel do CoxinhaOS (M-mode) expõe **uma única syscall** (`sys_ipc`: `SEND` / `RECV` /
-`WAIT_IRQ`) e nenhum acesso privilegiado a periféricos. Toda funcionalidade de bordo que
+O kernel do CoxinhaOS (M-mode) expõe **uma única syscall** (`sys_ipc`: `SEND` / `RECV`) e nenhum acesso privilegiado a periféricos. Toda funcionalidade de bordo que
 não seja escalonamento/trap/PMP vive como **servidor U-mode**: uma tarefa isolada por PMP
 NAPOT que fala só por `sys_ipc` e delega o trabalho pesado a uma **peça externa**
 (biblioteca/driver de terceiros) empacotada ao lado.
@@ -48,12 +47,11 @@ Mecanismo que todo servidor reusa, sem reimplementar:
   dados RW, pilha RW; opcional MMIO RW só para `hal-peripherals`). Nenhuma entrada PMP
   cobre a RAM do kernel (`0x80000000..0x80010000`) em U-mode.
 * **Única syscall**: `sys_ipc(a0=(flags<<8)\|destino, a1..a4=payload, a5=bloco)`.
-  `flags`: `SEND=1`, `RECV=2`, `WAIT_IRQ=4`. Status: `OK=0`, `DEAD=1`, `BAD=2`,
+  `flags`: `SEND=1`, `RECV=2`. Status: `OK=0`, `DEAD=1`, `BAD=2`,
   `BUSY=3`, `DENIED=4`.
 * **Zero-copy**: 16 blocos NAPOT de 256 B em `.ipc_pool`; a posse do bloco viaja com o
   `SEND` e volta no `ack`/`RECV`. Um bloco tem no máximo um dono vivo.
-* **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
-  `IRQ_MASK[t]` (quais IRQs `t` pode esperar). Sem bit → `ST_DENIED`, sem tocar estado.
+* **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar). Sem bit → `ST_DENIED`, sem tocar estado.
 * **Fault isolado**: violação de PMP mata só a tarefa culpada (`handle_task_fault`),
   libera seus blocos e acorda quem esperava reply com `ST_DEAD`. O restante segue vivo.
 
@@ -155,8 +153,7 @@ build no **Estágio 7**.
 
 ## 7. Relação com a demo atual (v0.3)
 
-A demo já roda em U-mode com 4 tarefas isoladas por PMP e uma única syscall (`sys_ipc`).
-Os drivers de timer (CLINT) e UART (UART0) são os **antes de fato** do `hal-peripherals`:
-MMIO direto em U-mode com janela PMP concedida (task 0 → CLINT `0x02000000`, task 1 →
-UART0 `0x10000000`), e a task 2 (app) sem MMIO — exatamente o modelo que a regra I9
-generaliza para todos os servidores futuros.
+A demo já roda em U-mode com 5 tarefas de boot (+ shell) isoladas por PMP e uma única syscall (`sys_ipc`).
+O driver de UART (UART0) é o **antes de fato** do `hal-peripherals`: MMIO direto em U-mode com
+janela PMP concedida (task 1 → UART0 `0x10000000`). O CLINT é gerenciado pelo kernel em M-mode
+via `SLEEP`; nenhuma tarefa U-mode acessa o CLINT diretamente.

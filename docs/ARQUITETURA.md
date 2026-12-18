@@ -70,7 +70,12 @@ Propriedades centrais:
 | `.task_test.text` | 0x80019000 | 4 KiB | RX | teste de preempção (t0 vivo sob MTIP) |
 | `.task_test.data` | 0x8001A000 | 4 KiB | RW | TEST_OK / TEST_FAIL |
 | `.task_test.stack` | 0x8001B000 | 4 KiB | RW | pilha da task 3 (topo 0x8001C000) |
-| `.ipc_pool` | 0x80020000 | 4 KiB | posse móvel | 16 blocos × 256 B (NAPOT) |
+| `.task_sup.text` | 0x8001C000 | 4 KiB | RX | supervisor |
+| `.task_sup.data` | 0x8001D000 | 4 KiB | RW | dados do supervisor |
+| `.task_sup.stack` | 0x8001E000 | 4 KiB | RW | pilha do supervisor |
+| `.task_worker.text` | 0x8001F000 | 4 KiB | RX | código dos workers |
+| `.task_stacks` | 0x80020000 | 64 KiB | RW por pilha | 16 pilhas de 4 KiB indexadas por ID |
+| `.ipc_pool` | 0x80030000 | 4 KiB | posse móvel | 16 blocos × 256 B (NAPOT) |
 
 ### MMIO (QEMU virt)
 
@@ -106,7 +111,7 @@ escritas em `pmpaddr0..7`/`pmpcfg0..1` a cada `context_switch_to`.
 ```
 offset 0     tf: TrapFrame            regs[0..32] (4*i) + pc (128)         132 B
 offset 132   arch: ArchPmpConfig      addr[8] (132..160) + cfg[2] (164,168) 40 B
-offset 172   op: Op                   1 B tag (+1 B payload)  → RecvReply(u8)|WaitIrq(u8)
+offset 172   op: Op                   1 B tag (+1 B payload)  → RecvReply(u8)|Sleep
 offset 174   state: State             Ready | Blocked | Faulted
 offset 175   mbox_valid, mbox_from, mbox_block ... mbox[4]
 ```
@@ -126,7 +131,6 @@ static mut LEVELS: u32;                  // bit p = nível p tem tarefa pronta
 static mut CURSOR: [u8; 16];             // último id despachado em cada nível
 static mut CUR: u8;                      // tarefa ativa
 static mut BLOCK_OWNER: [u8; 16];        // 0xFF = livre
-static mut IRQ_LATCH: u32;               // IRQs chegadas antes de um WAIT_IRQ
 ```
 
 ### 3.3 ABI de `sys_ipc` (zero-translation)
@@ -137,21 +141,19 @@ static mut IRQ_LATCH: u32;               // IRQs chegadas antes de um WAIT_IRQ
 | `a1..a4` | payload (4 palavras) | payload do remetente |
 | `a5` | bloco zero-copy (0..15) ou 0xFF | bloco recebido |
 
-`flags`: `SEND=1`, `RECV=2`, `WAIT_IRQ=4`; `CLOCK=128`, `SLEEP=256`. `status`: `OK=0`, `DEAD=1`, `BAD=2`,
+`flags`: `SEND=1`, `RECV=2`; `CLOCK=128`, `SLEEP=256`. `status`: `OK=0`, `DEAD=1`, `BAD=2`,
 `BUSY=3` (caixa cheia; `a3=MBOX_TAG`), `DENIED=4` (sem capacidade).
 
 **Capacidades estáticas** (const-assadas no boot, testadas por AND em O(1)):
-`SEND_MASK[t]` = bitmask de destinos que `t` pode endereçar; `IRQ_MASK[t]` = bitmask de IRQs
-em que `t` pode fazer `WAIT_IRQ`. Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
+`SEND_MASK[t]` = bitmask de destinos que `t` pode endereçar. Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
 Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks devolvem o bloco); TEST→{UART};
-`IRQ_MASK` para o MTI ficou **vazio**: o timer é do kernel (`CLOCK`/`SLEEP`), nenhuma tarefa pode esperar a IRQ 7.
+`IRQ_MASK` não existe mais: o timer é do kernel (`SLEEP`), nenhuma tarefa espera IRQ.
 
 | Combinação | Semântica |
 |---|---|
 | `SEND` | entrega payload a `destino`; se ele espera → Direct Process Switch; senão caixa de 1 slot; retorna `OK`, `DEAD` (task morta) ou `BAD` |
 | `RECV` | consome a caixa se houver; senão bloqueia até um `SEND` (de qualquer um, destino 0xFF) |
 | `SEND\|RECV` | chamada síncrona: envia + bloqueia esperando reply do destino |
-| `WAIT_IRQ` | bloqueia até a IRQ (latch consumido na hora se já chegou) |
 
 ---
 
@@ -184,7 +186,7 @@ Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks d
                  READY=0b1000 → next=3 (test retoma o loop quente do ponto exato)
  t≈0.7   U-mode  task3: loop termina; t0 == padrão (restaurado pelo _arch_switch_to)
                  → "[test] ... t0 preservado (ok)" via bloco 2 → UART → ack → RECV → bloq.
-                 READY=0; há waiter (timer em WaitIrq 7) → wfi M-mode  ← CPU dorme ~0.8 s
+                 READY=0; há waiter (timer em Sleep) → wfi M-mode  ← CPU dorme ~0.8 s
  t≈1.2   MTIP ↑ → poll mip&mie → handle_irq(7) → mtimecmp=MAX → wake(timer) → timer:
          kind==REQ_WATCHDOG → SEND|RECV → UART (bloco 1; a UART devolve no ack — repetível)
          U-mode  task1: imprime "[timer->uart] watchdog: ..." → ack → bloqueia
@@ -207,7 +209,7 @@ Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks d
                     spawn()
                       │
                       ▼
-                 ┌─────────┐   block (SEND wait / RECV / WAIT_IRQ)
+                 ┌─────────┐   block (SEND wait / RECV / SLEEP)
                  │  READY  │◄──────────────────────────────┐
                  │ bit=1   │─────────────────────────────┐ │
                  └────┬────┘                             │ │ wake (SEND chega /
@@ -217,7 +219,7 @@ Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks d
                       │ ecall                    │   BLOCKED    │
                       └──→ sys_ipc ─────────────►│ bit=0        │
                                                │ Op: RecvReply│
-                                               │     WaitIrq  │
+                                               │     Sleep    │
                                                └──────────────┘
                       │
                       │ fault (PMP / illegal)
@@ -256,9 +258,7 @@ _trap_vector (mtvec, DIRECT):
 if MPP == 3 (veio do M-mode) → console::fatal + shutdown   (bug do kernel)
 if mcause & (1<<31):                                        (interrupção)
     handle_irq(mcause & 0x7fffffff)
-       ├─ ack_and_mask_irq(irq)      → mtimecmp = u64::MAX  (ANTES de acordar!)
-       ├─ wake(irq)                  → 1ª tarefa em WaitIrq(irq): Op=None, bit=1, a0=OK
-       └─ senão IRQ_LATCH |= 1<<irq  → a IRQ chegou cedo; WAIT_IRQ consome
+       └─ apenas timer: desarma mtimecmp e acorda tarefas em Sleep cujo prazo venceu
 elif mcause == 8:                                            (ecall de U-mode)
     tf.pc += 4                       ← REGRA: mepc += 4 (não reexecuta o ecall)
     sys_ipc(CUR)
@@ -286,7 +286,7 @@ está ligado, um MTIP durante a execução de uma tarefa **trapa para `_trap_vec
   de `tcb(t).arch`.
 * No `SEND` com `a5 != 0xFF`: se `BLOCK_OWNER[b] != cur` → `ST_BAD` (ninguém lê o
   bloco de outro). Caso contrário a posse viaja junto com a mensagem.
-* No `WAIT_IRQ`/`RECV`, `a5` devolve o bloco recebido — é assim que o app recupera
+* No `RECV`, `a5` devolve o bloco recebido — é assim que o app recupera
   o bloco 0 depois do `SEND|RECV` para a UART, e o timer recupera o bloco 1 depois
   do ack.
 * Em `handle_task_fault`, todo bloco cujo dono é a tarefa morta é devolvido ao
@@ -304,9 +304,9 @@ arbitrário nunca entra em PMP — a tarefa só pode nomear blocos 0..15.
 |---|---|
 | Ordem dos campos do `TaskControlBlock` | asm lê `tf` em 0 e `arch` em 132; quebra o switch. Há `const _: () = assert!(size_of...)` sugerido para CI. |
 | Remover `t0` de `out("t0")` no `sys_call` | o compilador pode manter valor vivo em `t0` atravessando o ecall e corromper a tarefa |
-| Esquecer `mtimecmp=MAX` no `ack_and_mask_irq` | loop infinito de reentrada de IRQ (MTIP fica colado em 1) |
+| Esquecer `mtimecmp=MAX` no desarme do timer | loop infinito de reentrada de IRQ (MTIP fica colado em 1) |
 | Esquecer `tf.pc += 4` no ecall | a tarefa reexecuta o ecall para sempre (loop de syscall) |
-| Deixar `mtimecmp=0` no boot com `mie.MTIE=1` | MTIP nasce ativo → interrupção fantasma antes do 1º WAIT_IRQ |
+| Deixar `mtimecmp=0` no boot com `mie.MTIE=1` | MTIP nasce ativo → interrupção fantasma antes do primeiro prazo de `SLEEP` |
 | PMP com `L=1` | M-mode também passa a ser filtrado → kernel perde acesso ao próprio TCB |
 | Região PMP fora de potência de 2 | `assert!` de `const fn napot` quebra o **build** (proposital) |
 | `.ipc_pool` desalinhado de 256 B | `ASSERT` do `memory.x` quebra o **link** (proposital) |
@@ -324,16 +324,16 @@ arbitrário nunca entra em PMP — a tarefa só pode nomear blocos 0..15.
 2. `qemu-system-riscv32 -machine virt -nographic -bios none -kernel target/riscv32imac-unknown-none-elf/release/coxinhaos`
    → sai com código **0** em ~1.2 s; saída byte-a-byte igual a `docs/saida_esperada.txt`,
    determinística em execuções repetidas.
-3. `-d int -D log`: 22 traps — 20 `user_ecall` + 1 `fault_load` (`mtval=0x80000000`) +
+3. `-d int -D log`: 215 traps — 213 `user_ecall` + 1 `fault_load` (`mtval=0x80000000`) +
    1 `m_timer` (`async:1`, `mcause=0x80000007` — a preempção de hardware da task 3);
    nenhum `illegal_instruction`, nenhuma IRQ repetida.
 4. ELF inspecionado: `.task_timer.text=0x80010000` (226 B), `.task_uart.text=0x80013000` (108 B),
    `.task_app.text=0x80016000` (114 B), `.task_test.text=0x80019000` (158 B),
-   `.ipc_pool=0x80020000` (4096 B).
+   `.ipc_pool=0x80030000` (4096 B).
 5. O binário inteiro tem ~47 KiB (sem `alloc`, sem libc, zero dependências).
 6. Testes de mutação (em cópias descartáveis, cada bug reintroduzido deve falhar):
    A1 sem restauração de `t0` → `[test] FALHA: t0 foi corrompido durante a preempcao!`;
    A3 `shutdown(false)` → exit code 1; A4 sem `APP→TIMER` → app recebe `ST_DENIED`.
 7. v0.3 (segunda rodada): deadlock sintético → linha `DEADLOCK` + exit 1 (demo normal exit 0);
-   `WAIT_IRQ(39)` → `ST_BAD`; `flags==0` → `ST_BAD`; `--no-default-features` compila limpo e
-   roda sem a linha PREEMPT (feature `trace`); watchdog agora decide por sonda `ST_DEAD`.
+   `flags==0` → `ST_BAD`; `--no-default-features` compila limpo e roda sem a linha PREEMPT
+   (feature `trace`); watchdog agora decide por sonda `ST_DEAD`.

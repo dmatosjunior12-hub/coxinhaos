@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [ main, arena/8ab02e70-coxinhaos ]
+    branches: [ main, 'arena/**' ]
   pull_request:
-    branches: [ main, arena/8ab02e70-coxinhaos ]
+    branches: [ main, 'arena/**' ]
 
 jobs:
   build-and-verify:
@@ -78,9 +78,12 @@ jobs:
           illegals=$(awk '/desc=illegal_instruction/ { n++ } END { print n+0 }' /tmp/int.log)
           echo "user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
           echo "::warning::user_ecall=$ecalls fault_load=$faults m_timer=$timers illegal_instruction=$illegals"
-          # user_ecall muda a cada fatia da demo (85 no Est.1, fatia 2). Faixa em vez
+          # user_ecall muda a cada fatia da demo (183 no Est.1, fatia 4). Faixa em vez
           # de numero exato: pega demo que nao roda e tempestade de traps sem exigir
           # recalibracao a cada mudanca de tarefa.
+          # m_timer=1 e o unico prazo que vence com U-mode rodando (400 ms, preempta a
+          # task 3). Com MIE=0 no M-mode, os demais prazos viram poll de mip&mie no
+          # schedule/wfi e NAO geram trap: nao aparecem no -d int por desenho.
           test "$ecalls" -ge 60
           test "$ecalls" -le 250
           test "$faults" -eq 1

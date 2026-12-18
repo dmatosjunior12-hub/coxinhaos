@@ -12,6 +12,18 @@ pub trait Platform {
 
     /// `ok=true` => FINISHER_PASS; `ok=false` => falha da plataforma.
     fn shutdown(ok: bool) -> !;
+
+    /// Le o contador de tempo (CLINT mtime, 64 bits em RV32). Monotonico.
+    fn now() -> u64;
+
+    /// Arma o comparador do timer para disparar em `deadline` (ticks).
+    fn arm_at(deadline: u64);
+
+    /// IRQ do timer da plataforma (MTI no QEMU virt).
+    fn timer_irq() -> u8;
+
+    /// Ticks por milissegundo do contador de hardware.
+    const TICKS_PER_MS: u32;
 }
 
 pub mod qemu_virt;

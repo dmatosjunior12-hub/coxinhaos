@@ -5,7 +5,11 @@
 //!   mais alto. Dentro do nível, um cursor roda em round-robin (sem quantum).
 //! * **Stackless**: bloquear = gravar um `Op` (1 byte) no TCB e sair; o
 //!   kernel nunca suspende função no meio.
-//! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ`.
+//! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ` / `TASK_*` /
+//!   `CLOCK` / `SLEEP`.
+//! * **Relogio do kernel (tickless)**: `CLOCK` le `mtime`; `SLEEP(ms)` agenda o
+//!   prazo numa fila estatica de 8 slots e arma o comparador so no menor prazo;
+//!   a IRQ do timer acorda quem venceu e rearma no proximo. Sem tick periodico.
 //! * **Direct Process Switch** só quando nenhum nível de prioridade maior tem
 //!   tarefa pronta: `LEVELS & ((1 << PRIO[dst]) - 1) == 0`.
 //! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
@@ -30,6 +34,11 @@ pub const FLAG_TASK_CREATE: usize = 8;
 pub const FLAG_TASK_EXIT: usize = 16;
 pub const FLAG_TASK_KILL: usize = 32;
 pub const FLAG_TASK_YIELD: usize = 64;
+pub const FLAG_CLOCK: usize = 128;
+pub const FLAG_SLEEP: usize = 256;
+
+/// Slots da fila de prazos (tarefas dormindo ao mesmo tempo).
+pub const SLEEP_MAX: usize = 8;
 
 /// Imagem de uma tarefa criada em runtime: (pc, sp, PMP). Fornecida pelo BSP
 /// em `set_task_image` — o núcleo não conhece endereço de código de tarefa.
@@ -44,7 +53,7 @@ pub const MBOX_TAG: usize = 0x4D42; // a3 padrao no ack de mailbox cheia
 
 /// Continuação de 1 byte: o que a tarefa está esperando.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Op { None, RecvReply(u8), WaitIrq(u8) }
+pub enum Op { None, RecvReply(u8), WaitIrq(u8), Sleep(u8) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State { Free, Ready, Blocked, Faulted, Dead }
@@ -97,6 +106,11 @@ static mut IRQ_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut CREATE_MASK: u32 = 0;
 static mut KILL_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut TASK_IMAGE: Option<TaskImage> = None;
+/// Fila de prazos: `SLEEPERS[s]` = deadline em ticks, `SLEEP_WHO[s]` = id dono.
+static mut SLEEPERS: [u64; SLEEP_MAX] = [0; SLEEP_MAX];
+static mut SLEEP_WHO: [u8; SLEEP_MAX] = [0; SLEEP_MAX];
+/// Bit `s` ligado = slot `s` da fila ocupado.
+static mut SLEEPING: u8 = 0;
 
 #[inline(always)]
 fn tcb(i: usize) -> *mut TaskControlBlock {
@@ -142,13 +156,40 @@ fn pick() -> Option<usize> {
 fn set_a0(cur: usize, status: usize) {
     with_tcb(cur, |t| t.tf.regs[A0] = ((NO_OWNER as usize) << 8) | status)
 }
-fn block(i: usize, op: Op) {
-    with_tcb(i, |t| { t.op = op; t.state = State::Blocked; });
-    ready_off(i);
+fn block(i: usize, op: Op) { with_tcb(i, |t| { t.op = op; t.state = State::Blocked; }); ready_off(i); }
+fn wake_task(i: usize, a0: usize) { with_tcb(i, |t| { t.op = Op::None; t.state = State::Ready; t.tf.regs[A0] = a0; }); ready_on(i); }
+
+/// Menor prazo agendado — o que o comparador do timer deve perseguir.
+fn next_deadline() -> Option<u64> {
+    (0..SLEEP_MAX).filter(|s| unsafe { SLEEPING } & (1u8 << *s) != 0)
+        .map(|s| unsafe { SLEEPERS[s] }).min()
 }
-fn wake_task(i: usize, a0: usize) {
-    with_tcb(i, |t| { t.op = Op::None; t.state = State::Ready; t.tf.regs[A0] = a0; });
-    ready_on(i);
+
+/// Arma o comparador no menor prazo. Sem prazo, o `ack` da IRQ ja desarmou.
+fn arm_next() {
+    if let Some(d) = next_deadline() { CurrentPlatform::arm_at(d) }
+}
+
+/// Poe `cur` para dormir `ms` e arma o comparador se preciso; `false` = fila cheia.
+fn sleep_start(cur: usize, ms: usize) -> bool {
+    let Some(slot) = (0..SLEEP_MAX).find(|s| unsafe { SLEEPING } & (1u8 << *s) == 0) else { return false };
+    let ticks = (ms as u64).wrapping_mul(CurrentPlatform::TICKS_PER_MS as u64);
+    let at = CurrentPlatform::now().wrapping_add(ticks);
+    unsafe { SLEEPERS[slot] = at; SLEEP_WHO[slot] = cur as u8; SLEEPING |= 1u8 << slot; }
+    block(cur, Op::Sleep(slot as u8));
+    arm_next();
+    true
+}
+
+/// Acorda quem venceu o prazo (varios podem vencer de uma vez) e rearma no proximo.
+fn sleep_wake() {
+    let now = CurrentPlatform::now();
+    for s in 0..SLEEP_MAX {
+        if unsafe { SLEEPING } & (1u8 << s) == 0 || unsafe { SLEEPERS[s] } > now { continue }
+        unsafe { SLEEPING &= !(1u8 << s) };
+        wake_task(unsafe { SLEEP_WHO[s] } as usize, ((NO_OWNER as usize) << 8) | ST_OK);
+    }
+    arm_next();
 }
 #[inline(always)]
 fn put_payload(d: &mut TaskControlBlock, from: usize, p: [usize; 4], block: u8) {
@@ -190,8 +231,6 @@ pub fn grant_block(block: usize, owner: usize) -> bool {
 
 /// Capacidade: `from` pode fazer SEND para `to`.
 pub fn grant_send(from: usize, to: usize) { unsafe { SEND_MASK[from] |= 1 << to } }
-/// Capacidade: `task` pode fazer WAIT_IRQ na IRQ `irq` (n<32: sem shift louco).
-pub fn grant_irq(task: usize, irq: u8) { unsafe { IRQ_MASK[task] |= 1 << (irq & 31) } }
 /// Capacidade: `task` pode criar tarefas (FLAG_TASK_CREATE).
 pub fn grant_create(task: usize) { unsafe { CREATE_MASK |= 1 << task } }
 /// Capacidade: `from` pode matar `to` (FLAG_TASK_KILL).
@@ -237,7 +276,8 @@ fn is_deadlocked() -> bool {
 }
 
 fn has_waiter() -> bool {
-    (0..MAX_TASKS).any(|i| with_tcb(i, |t| matches!(t.op, Op::WaitIrq(_)) && t.state == State::Blocked))
+    (0..MAX_TASKS).any(|i| with_tcb(i, |t| t.state == State::Blocked
+        && matches!(t.op, Op::WaitIrq(_) | Op::Sleep(_))))
 }
 
 fn wake(irq: u8) -> bool {
@@ -252,7 +292,12 @@ fn wake(irq: u8) -> bool {
 
 fn handle_irq(irq: u8) {
     CurrentPlatform::ack_and_mask_irq(irq); // ANTI-TEMPESTADE: desarma antes de acordar
-    if !wake(irq) { unsafe { IRQ_LATCH |= 1 << irq } }
+    let woke = wake(irq);
+    if irq == CurrentPlatform::timer_irq() {
+        sleep_wake(); // acorda os prazos vencidos e rearma no proximo
+    } else if !woke {
+        unsafe { IRQ_LATCH |= 1 << irq }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +337,11 @@ pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
 /// blocos dela, acorda quem esperava reply com ST_DEAD e poda o IRQ_LATCH pelas
 /// capacidades que continuam vivas (M6).
 fn reap(id: usize, faulted: bool) {
-    with_tcb(id, |t| { t.state = if faulted { State::Faulted } else { State::Dead }; t.op = Op::None; });
+    let op = with_tcb(id, |t| { let op = t.op; t.state = if faulted { State::Faulted } else { State::Dead }; t.op = Op::None; op });
+    if let Op::Sleep(s) = op {
+        unsafe { SLEEPING &= !(1u8 << s) };
+        arm_next(); // prazo de tarefa morta sai da fila
+    }
     ready_off(id);
     for i in 0..MAX_TASKS {
         if i != id && with_tcb(i, |o| o.op == Op::RecvReply(id as u8)) {
@@ -328,7 +377,7 @@ fn sys_ipc(cur: usize) {
     // N7: flags==0 ou bits desconhecidos: se cair fora, a0 volta INALTERADO e
     // o chamador leria "status" = destino. Resposta explicita: ST_BAD.
     if flags == 0
-        || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ | FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD) != 0
+        || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ | FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD | FLAG_CLOCK | FLAG_SLEEP) != 0
     {
         set_a0(cur, ST_BAD);
         return;
@@ -339,6 +388,18 @@ fn sys_ipc(cur: usize) {
         sys_task(cur, ops, target);
         return;
     }
+    if flags == FLAG_CLOCK {
+        // CLOCK: a1 = ticks lo, a2 = ticks hi (64 bits em RV32).
+        let now = CurrentPlatform::now();
+        with_tcb(cur, |t| { t.tf.regs[A1] = now as usize; t.tf.regs[A2] = (now >> 32) as usize; });
+        set_a0(cur, ST_OK);
+        return;
+    }
+    if flags == FLAG_SLEEP {
+        if !sleep_start(cur, p1) { set_a0(cur, ST_BUSY) } // a0 volta no wake
+        return;
+    }
+
     if flags & FLAG_WAIT_IRQ != 0 {
         // N4: só IRQ representavel no latch de 32 bits; irq>=32 faria
         // `1 << irq` girar o shift (debug: panic; release: mascara -> bit de

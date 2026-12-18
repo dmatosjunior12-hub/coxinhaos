@@ -29,6 +29,39 @@ const PMP_NAPOT: u8 = 0b11 << 3;
 /// 4..7 = blocos IPC zero-copy (posse móvel). Sobram 8 entradas de hardware.
 pub const PMP_ENTRIES: usize = 8;
 
+/// Constantes da interface única de syscall (`sys_ipc`).
+/// Definidas na camada de arquitetura para evitar dependência circular
+/// entre kernel e backend de CPU; serão movidas para crate próprio na F3.
+pub const FLAG_SEND: usize = 1;
+pub const FLAG_RECV: usize = 2;
+pub const FLAG_TASK_CREATE: usize = 8;
+pub const FLAG_TASK_EXIT: usize = 16;
+pub const FLAG_TASK_KILL: usize = 32;
+pub const FLAG_TASK_YIELD: usize = 64;
+pub const FLAG_CLOCK: usize = 128;
+pub const FLAG_SLEEP: usize = 256;
+pub const FLAG_STAT: usize = 512;
+
+/// Status de retorno (baixo byte de `a0`).
+pub const ST_OK: usize = 0;
+pub const ST_DEAD: usize = 1;
+pub const ST_BAD: usize = 2;
+pub const ST_BUSY: usize = 3;
+pub const ST_DENIED: usize = 4;
+
+/// Pool zero-copy: endereço base e geometria dos blocos (NAPOT, 256 B cada).
+pub const IPC_POOL: usize = 0x8003_0000;
+pub const IPC_BLOCK_SIZE: usize = 256;
+pub const IPC_BLOCKS: usize = 16;
+
+/// Sentinelas de bloco.
+pub const NO_BLOCK: u8 = 0xFF;
+pub const NO_OWNER: u8 = 0xFF;
+pub const ANY: u8 = 0xFF;
+
+/// Marca de caixa de entrada cheia, devolvida em `a3`.
+pub const MBOX_TAG: usize = 0x4D42;
+
 /// Continuação de 1 byte: o que a tarefa está esperando.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Op { None, RecvReply(u8), Sleep(u8) }

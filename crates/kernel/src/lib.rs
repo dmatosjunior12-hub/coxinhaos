@@ -21,13 +21,12 @@
 
 #![no_std]
 
-use coxinhaos_arch::{ArchPmpConfig, Architecture, A0, A1, A2, A3, A4, A5, SP, TaskControlBlock, Op, State};
+use coxinhaos_arch::{ArchPmpConfig, Architecture, A0, A1, A2, A3, A4, A5, SP, TaskControlBlock, Op, State, FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCKS, MBOX_TAG, NO_BLOCK, NO_OWNER, ST_BAD, ST_BUSY, ST_DEAD, ST_DENIED, ST_OK};
 use coxinhaos_arch_riscv::Riscv32;
 use coxinhaos_platform::Platform;
 use coxinhaos_platform_qemu::CurrentPlatform;
-use coxinhaos_syscall_abi::{FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCKS, MBOX_TAG, NO_BLOCK, NO_OWNER, ST_BAD, ST_BUSY, ST_DEAD, ST_DENIED, ST_OK};
 
-pub mod console;
+use coxinhaos_console as console;
 
 pub const MAX_TASKS: usize = 16;
 
@@ -75,8 +74,9 @@ unsafe fn tcb_table() -> &'static mut [TaskControlBlock] {
 
 /// Único acesso aos TCBs. O `&mut` nasce e morre dentro da closure, então
 /// nunca existem dois `&mut` vivos para o mesmo TCB (anti-aliasing).
+/// Privada ao crate: não expõe um `&mut` mutável sobre TCB para outros crates.
 #[inline(always)]
-pub fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
+fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
     unsafe { f(&mut *tcb(i)) }
 }
 

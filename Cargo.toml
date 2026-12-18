@@ -1,12 +1,12 @@
 [workspace]
 members = [
     ".",
-    "crates/syscall-abi",
     "crates/arch",
     "crates/arch-riscv",
     "crates/platform",
     "crates/platform-qemu",
     "crates/kernel",
+    "crates/console",
 ]
 
 [package]
@@ -21,8 +21,8 @@ coxinhaos-arch = { path = "crates/arch" }
 coxinhaos-arch-riscv = { path = "crates/arch-riscv" }
 coxinhaos-platform = { path = "crates/platform" }
 coxinhaos-platform-qemu = { path = "crates/platform-qemu" }
-coxinhaos-kernel = { path = "crates/kernel" }
-coxinhaos-syscall-abi = { path = "crates/syscall-abi" }
+coxinhaos-kernel = { path = "crates/kernel", default-features = false }
+coxinhaos-console = { path = "crates/console", default-features = false }
 
 [features]
 # "trace": imprime a linha PREEMPT via UART polled em CADA trap de IRQ em

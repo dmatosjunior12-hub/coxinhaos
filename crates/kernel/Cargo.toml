@@ -10,8 +10,8 @@ coxinhaos-arch = { path = "../arch" }
 coxinhaos-arch-riscv = { path = "../arch-riscv" }
 coxinhaos-platform = { path = "../platform" }
 coxinhaos-platform-qemu = { path = "../platform-qemu" }
-coxinhaos-syscall-abi = { path = "../syscall-abi" }
+coxinhaos-console = { path = "../console", default-features = false }
 
 [features]
 default = ["trace"]
-trace = []
+trace = ["coxinhaos-console/trace"]

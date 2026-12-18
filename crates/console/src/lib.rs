@@ -1,4 +1,6 @@
-//! Console do kernel (M-mode): UART0 polled. Reporta fault, preempção, fim.
+//! Console do kernel (M-mode): UART0 polled. Reporta fault, preempcao, fim.
+
+#![no_std]
 
 use core::ptr::{read_volatile, write_volatile};
 

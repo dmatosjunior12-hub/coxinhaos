@@ -29,12 +29,12 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_R, PMP_W, PMP_X};
+use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_R, PMP_W, PMP_X, FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCK_SIZE, IPC_POOL, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK};
 use coxinhaos_arch_riscv::Riscv32;
-use coxinhaos_kernel::{self as kernel, console};
+use coxinhaos_kernel::{self as kernel};
+use coxinhaos_console as console;
 use coxinhaos_platform::Platform;
 use coxinhaos_platform_qemu::{CurrentPlatform, UART0};
-use coxinhaos_syscall_abi::{FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCK_SIZE, IPC_POOL, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK};
 
 // ---------------------------------------------------------------------------
 // Fonte única das constantes do alvo (memory.x espelha os ASSERTs abaixo)

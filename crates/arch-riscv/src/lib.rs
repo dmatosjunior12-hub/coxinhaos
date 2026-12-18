@@ -5,8 +5,7 @@
 
 #![no_std]
 
-use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_ENTRIES, PMP_R, PMP_W, TaskControlBlock};
-use coxinhaos_syscall_abi::{IPC_BLOCK_SIZE, IPC_BLOCKS, IPC_POOL};
+use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_ENTRIES, PMP_R, PMP_W, TaskControlBlock, IPC_BLOCK_SIZE, IPC_BLOCKS, IPC_POOL};
 
 /// NAPOT dos 16 blocos de 256 B do `.ipc_pool`, assado em tempo de compilação.
 const BLOCK_NAPOT: [u32; IPC_BLOCKS] = {

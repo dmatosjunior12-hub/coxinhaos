@@ -1,0 +1,13 @@
+[package]
+name = "coxinhaos-console"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: console de kernel (M-mode), UART0 polled"
+license = "MIT"
+
+[dependencies]
+coxinhaos-platform-qemu = { path = "../platform-qemu" }
+
+[features]
+default = ["trace"]
+trace = []

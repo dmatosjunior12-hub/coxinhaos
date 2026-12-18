@@ -3,6 +3,8 @@
 //! A arquitetura fornece trap, troca de contexto e PMP/MPU. A plataforma
 //! fornece boot do hardware, reconhecimento/mascaramento de IRQ e shutdown.
 
+#![no_std]
+
 pub trait Platform {
     /// Prepara o hardware da plataforma antes de iniciar as tarefas.
     fn init();
@@ -13,7 +15,7 @@ pub trait Platform {
     /// `ok=true` => FINISHER_PASS; `ok=false` => falha da plataforma.
     fn shutdown(ok: bool) -> !;
 
-    /// Le o contador de tempo (CLINT mtime, 64 bits em RV32). Monotonico.
+    /// Lê o contador de tempo (CLINT mtime, 64 bits em RV32). Monotônico.
     fn now() -> u64;
 
     /// Arma o comparador do timer para disparar em `deadline` (ticks).
@@ -25,8 +27,3 @@ pub trait Platform {
     /// Ticks por milissegundo do contador de hardware.
     const TICKS_PER_MS: u32;
 }
-
-pub mod qemu_virt;
-
-/// Plataforma atualmente selecionada pelo binário de referência.
-pub type CurrentPlatform = qemu_virt::QemuVirt;

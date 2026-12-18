@@ -1,0 +1,8 @@
+[package]
+name = "coxinhaos-arch"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: fronteira de portabilidade - tipos compartilhados e trait Architecture"
+license = "MIT"
+
+[dependencies]

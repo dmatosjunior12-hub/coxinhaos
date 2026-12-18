@@ -1,0 +1,8 @@
+[package]
+name = "coxinhaos-syscall-abi"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: interface unica de comunicacao (sys_ipc) - flags, status, pool zero-copy"
+license = "MIT"
+
+[dependencies]

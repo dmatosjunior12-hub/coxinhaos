@@ -1,8 +1,10 @@
 //! Backend de plataforma QEMU `virt` para a arquitetura RISC-V 32.
 
+#![no_std]
+
 use core::ptr::{read_volatile, write_volatile};
 
-use super::Platform;
+use coxinhaos_platform::Platform;
 
 /// UART 16550 da máquina QEMU `virt`.
 pub const UART0: usize = 0x1000_0000;
@@ -17,6 +19,9 @@ pub const IRQ_MTI: u8 = 7;
 const IRQ_MEI: u8 = 11;
 
 pub struct QemuVirt;
+
+/// Plataforma atualmente selecionada pelo binário de referência.
+pub type CurrentPlatform = QemuVirt;
 
 impl Platform for QemuVirt {
     fn init() {

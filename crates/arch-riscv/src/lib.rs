@@ -1,32 +1,19 @@
 //! CoxinhaOS — backend RISC-V 32 (RV32IMAC, M-mode + U-mode, PMP NAPOT).
 //!
-//! O `asm!` e o acesso a CSR do sistema moram aqui. MMIO e controle de IRQ
-//! específicos do QEMU `virt` ficam em `platform::qemu_virt`.
-//!
-//! ## Trap sem pilha de kernel por tarefa
-//!
-//! * `mscratch` tem disciplina fixa: **0 enquanto o kernel roda** e o
-//!   ponteiro do TCB ativo enquanto uma tarefa roda em U-mode. O vetor faz
-//!   `csrrw sp, mscratch, sp` e testa `sp == 0`: zero significa trap vindo
-//!   do M-mode (sem TCB; vai para o caminho fatal), senão o `sp` é o TCB e
-//!   os 31 GPRs + `mepc` são gravados no `TrapFrame` DENTRO dele.
-//! * O kernel roda com `MIE=0` (nunca é preemptido); IRQ pendente é vista
-//!   por poll de `mip & mie` no laço de despacho, ou por trap vindo do
-//!   U-mode (preempção real: o `mret` devolve `MIE=1`).
-//! * `mepc += 4` no `ecall` de U-mode (mcause == 8): sem isso a tarefa
-//!   reexecutaria o mesmo `ecall` para sempre.
-//! * Sem tarefa pronta, o kernel dorme em `wfi` (M-mode, tickless); o
-//!   `wfi` acorda com `mip & mie != 0` e o poll seguinte captura a IRQ.
+//! Todo o `asm!` e acesso a CSR do sistema moram aqui. MMIO e controle de IRQ
+//! específicos do QEMU `virt` ficam em `crates/platform-qemu`.
 
-use super::{ArchPmpConfig, Architecture, PMP_ENTRIES, PMP_R, PMP_W};
-use crate::kernel::{self, TaskControlBlock, IPC_BLOCK_SIZE, IPC_BLOCKS, MAX_TASKS};
+#![no_std]
+
+use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_ENTRIES, PMP_R, PMP_W, TaskControlBlock};
+use coxinhaos_syscall_abi::{IPC_BLOCK_SIZE, IPC_BLOCKS, IPC_POOL};
 
 /// NAPOT dos 16 blocos de 256 B do `.ipc_pool`, assado em tempo de compilação.
 const BLOCK_NAPOT: [u32; IPC_BLOCKS] = {
     let mut a = [0u32; IPC_BLOCKS];
     let mut i = 0;
     while i < IPC_BLOCKS {
-        a[i] = ArchPmpConfig::napot(crate::IPC_POOL + i * IPC_BLOCK_SIZE, IPC_BLOCK_SIZE);
+        a[i] = ArchPmpConfig::napot(IPC_POOL + i * IPC_BLOCK_SIZE, IPC_BLOCK_SIZE);
         i += 1;
     }
     a
@@ -123,33 +110,26 @@ impl Architecture for Riscv32 {
 
     /// Move a posse PMP de um bloco. Retorna false (sem tocar em nada) se a
     /// tarefa destino nao tem slot livre — nada de posse "sem PMP".
-    fn set_ipc_block_owner(block_id: usize, owner: Option<usize>) -> bool {
+    fn set_ipc_block_owner(tcbs: &mut [TaskControlBlock], block_id: usize, owner: Option<usize>) -> bool {
         let nap = BLOCK_NAPOT[block_id];
         if let Some(t) = owner {
             // destino precisa de slot livre ANTES de qualquer mutacao (M2)
-            let free = kernel::with_tcb(t, |tc| (4..PMP_ENTRIES).any(|s| tc.arch.addr[s] == 0));
+            let free = (4..PMP_ENTRIES).any(|s| tcbs[t].arch.addr[s] == 0);
             if !free {
                 return false;
             }
         }
-        for i in 0..MAX_TASKS {
-            kernel::with_tcb(i, |tc| {
-                for s in 4..PMP_ENTRIES {
-                    if tc.arch.addr[s] == nap {
-                        tc.arch.clear(s);
-                    }
+        for tc in tcbs.iter_mut() {
+            for s in 4..PMP_ENTRIES {
+                if tc.arch.addr[s] == nap {
+                    tc.arch.clear(s);
                 }
-            });
+            }
         }
         if let Some(t) = owner {
-            return kernel::with_tcb(t, |tc| {
-                for s in 4..PMP_ENTRIES {
-                    if tc.arch.addr[s] == 0 {
-                        tc.arch.put(s, nap, PMP_R | PMP_W);
-                        return true;
-                    }
-                }
-                false
+            return (4..PMP_ENTRIES).find(|s| tcbs[t].arch.addr[*s] == 0).map_or(false, |s| {
+                tcbs[t].arch.put(s, nap, PMP_R | PMP_W);
+                true
             });
         }
         true

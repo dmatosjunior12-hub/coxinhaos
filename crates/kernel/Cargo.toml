@@ -1,0 +1,17 @@
+[package]
+name = "coxinhaos-kernel"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: microkernel - escalonador, sys_ipc, capacidades, fault handler"
+license = "MIT"
+
+[dependencies]
+coxinhaos-arch = { path = "../arch" }
+coxinhaos-arch-riscv = { path = "../arch-riscv" }
+coxinhaos-platform = { path = "../platform" }
+coxinhaos-platform-qemu = { path = "../platform-qemu" }
+coxinhaos-syscall-abi = { path = "../syscall-abi" }
+
+[features]
+default = ["trace"]
+trace = []

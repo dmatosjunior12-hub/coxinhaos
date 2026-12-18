@@ -17,7 +17,7 @@ if [[ ! -f "$elf" ]]; then
   exit 2
 fi
 
-source_lines=$(cloc --quiet --include-lang=Rust --json src/kernel src/arch src/platform \
+source_lines=$(cloc --quiet --include-lang=Rust --json crates/kernel/src crates/arch-riscv/src crates/platform-qemu/src crates/arch/src \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["SUM"]["code"])')
 elf_bytes=$(stat -c %s "$elf")
 

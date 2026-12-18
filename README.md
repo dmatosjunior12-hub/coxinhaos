@@ -37,7 +37,7 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
  U-mode  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
          │ task 0 TIMER │ │ task 1 UART  │ │ task 2 APP   │ │ task 3 TEST  │
          │ prio 0 (max) │ │ prio 1       │ │ prio 2       │ │ prio 3       │
-         │ MMIO: CLINT  │ │ MMIO: UART0  │ │ sem MMIO     │ │ sem MMIO     │
+         │ sem MMIO     │ │ MMIO: UART0  │ │ sem MMIO     │ │ sem MMIO     │
          └──────┬───────┘ └──────┬───────┘ └──────┬───────┘ └──────┬───────┘
                 │        sys_ipc (a0..a5, ecall)  │                │
  ───────────────┼───────────────┼────────────────┼────────────────┼─────────
@@ -376,13 +376,13 @@ documentadas como limitação conhecida. O que mudou, achado por achado:
 | A1 | Alta | `_arch_switch_to` restaura `t0` como qualquer outro GPR e carrega `a0` por último (`lw a0, 40(a0)`, base==destino válido). **Teste de regressão vivo**: a task 3 mantém um padrão em `t0` durante 700 ms de loop quente, é preemptada pelo MTIP no meio (trap `async:1`, `m_timer`) e só reporta `(ok)` se `t0` voltou intacto. Verificado nos dois sentidos: com o bug reintroduzido, o relatório vira `FALHA` |
 | A2 | Alta | Direct Process Switch só quando `READY & ((1<<dst)-1) == 0` — sem inversão de prioridade sobre tarefa mais prioritária pronta |
 | A3 | Alta | `shutdown(ok: bool)`: `ok=false` escreve `FINISHER_FAIL` (`(1<<16)|0x3333`) → **exit code 1**. `panic_handler`, `fatal` e boot abortado usam `false`. Verificado: exit 1 |
-| A4 | Alta | Capacidades estáticas const-assadas: `SEND_MASK[t]` (quem `t` pode endereçar) e `IRQ_MASK[t]` (qual IRQ pode esperar). Sem máscara → `ST_DENIED`. Verificado: revogar `APP→TIMER` faz a app receber `ST_DENIED` e não bloquear |
+| A4 | Alta | Capacidades estáticas const-assadas: `SEND_MASK[t]` (quem `t` pode endereçar). Sem máscara → `ST_DENIED`. Verificado: revogar `APP→TIMER` faz a app receber `ST_DENIED` e não bloquear |
 | M1 | Média | Caixa de 1 slot cheia → `ST_BUSY` (com `a3=MBOX_TAG`); a posse do bloco é checada **antes** de qualquer mutação, então nada se perde nem fica órfão |
 | M2 | Média | `set_ipc_block_owner` devolve `bool`: valida slot livre (4..7) antes de tocar em `BLOCK_OWNER`; sem slot → `ST_BAD` e posse intacta |
 | M3 | Média | `spawn` começa com `*t = TaskControlBlock::new()` — o slot é zerado; nada de `Faulted`/`regs`/`mbox` velhos |
 | M4 | Média | Eliminado o aliasing: `tcb()` é privado e devolve `*mut`; todo acesso passa por `with_tcb(i, |t| ...)`, closures que nascem e morrem em um única expressão — nunca há dois `&mut` vivos para o mesmo TCB |
 | M5 | Média | `_start` para `mhartid != 0` em `wfi`. Disciplina de `mscratch`: **0 no kernel**, `&TCB` em U-mode; o vetor testa `sp==0` (trap de M-mode não toca TCB algum e vai ao caminho fatal). `mscratch=0` também no `init_cpu` |
-| M6 | Média | Após `mtimecmp=MAX`, read-back até o registrador refletir o disarm (sem latch espúrio em HW real). No fault da task, `IRQ_LATCH &= máscara das tarefas vivas` — latch de solicitante morto não envenena o futuro |
+| M6 | Média | Após `mtimecmp=MAX`, read-back até o registrador refletir o disarm (sem latch espúrio em HW real). |
 | M7 | Média | **v0.2 era só documentação**; v0.3 separa de verdade: `is_deadlocked()` (task viva em `RecvReply(x≠ANY)`) → `quiesce(true)` + `shutdown(false)` → **exit 1**; repouso → exit 0. Testado: app bloqueado esperando reply da task 3 → "DEADLOCK ... exit != 0", QEMU exit 1 |
 | B1 | Baixa | A UART imprime até NUL com `while n < IPC_BLOCK_SIZE`: nunca lê fora dos 256 B do bloco |
 | B2 | Baixa | `arm_timer` não dá volta por overflow. v0.2 saturava em ~429 s; **v0.3 (N3)** passou a somar em 64 bits: `ms: u64`, `ticks = ms*10_000` em 64 bits, carry somado ao `hi` — 1 h dorme 1 h |

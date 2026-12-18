@@ -161,7 +161,7 @@ Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
 
 ---
 
-## 4. Linha do tempo da demo (v0.2) — ordem observada no QEMU
+## 4. Linha do tempo da demo (v0.3) — ordem observada no QEMU
 
 ```
  t=0.0   M-mode  init_cpu: mtvec, mie.MTIE=1, mcounteren/scounteren.TM=1, mtimecmp=u64::MAX
@@ -171,12 +171,12 @@ Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
          U-mode  task1: RECV(any) → bloqueia                READY=0b1100 → next=2 (app)
          U-mode  task2: SEND|RECV → timer {REQ_DELAY, 400}
                  timer já esperava → completa → DIRECT SWITCH (higher=0) → timer
-         U-mode  task0: recebeu (from=2) → mtimecmp=mtime+4_000_000 → WAIT_IRQ(7) → bloqueia
+         U-mode  task0: recebeu (from=2) → mtimecmp=mtime+4_000_000 → SLEEP(400) → bloqueia
                  READY=0b1000 → next=3 (test): loop quente com padrão em t0 (700 ms, rdtime)
  t≈0.4   ⚡ MTIP (armado pelo driver) — TRAP DE HARDWARE EM U-MODE:
          async:1, mcause=0x80000007, MPP=U, mepc∈[0x80019000..]  (dentro da task 3)
          "PREEMPT task 3 interrompida em U-mode pela IRQ 7 (trap de hardware, MPP=U)"
-         ack_and_mask(7): mtimecmp=MAX (+read-back) → wake(timer) → schedule:
+         handle_irq(7): mtimecmp=MAX → wake(timer) → schedule:
          READY=0b1001 → trailing_zeros → timer
          U-mode  task0: SEND→app (reply OK+ST_OK). app é prio 2; READY tem timer(0) pronto
                  → higher = READY & 0b11 = bit0 ≠ 0 → SEM direct switch (A2)
@@ -184,7 +184,7 @@ Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
          U-mode  task2: "[app] Ola..." copia APP_TEXT → bloco 0 → SEND|RECV → uart (posse viaja)
          U-mode  task1: imprime bloco 0 (MMIO UART0) → ack a2=ACK_TAG devolve bloco → block
          U-mode  task2: SEND puro → timer {REQ_WATCHDOG, 800} → DIRECT SWITCH → timer
-         U-mode  task0: mtimecmp=mtime+8_000_000 → WAIT_IRQ(7) → bloqueia → next=2 (app)
+         U-mode  task0: mtimecmp=mtime+8_000_000 → SLEEP(800) → bloqueia → next=2 (app)
          U-mode  task2: lê 0x80000000 → LOAD ACCESS FAULT mcause=5 mtval=0x80000000
                  handle_task_fault(2): Faulted, bit2→0, bloco 0 liberado, dump console
                  READY=0b1000 → next=3 (test retoma o loop quente do ponto exato)
@@ -195,13 +195,13 @@ Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
          kind==REQ_WATCHDOG → SEND|RECV → UART (bloco 1; a UART devolve no ack — repetível)
          U-mode  task1: imprime "[timer->uart] watchdog: ..." → ack → bloqueia
          U-mode  task0: recebe ack(bloco 1 de volta) → RECV → bloqueia
-         READY=0; sem waiter; IRQ_LATCH=0; is_deadlocked()=false → quiesce(false) → FINISHER_PASS → exit(0)
+         READY=0; sem waiter; is_deadlocked()=false → quiesce(false) → FINISHER_PASS → exit(0)
 ```
 
 ### Traps observados no QEMU (`-d int`)
 
 ```
-19 × user_ecall   (mcause=8; um por sys_ipc)
+213 × user_ecall   (mcause=8; um por sys_ipc)
  1 × fault_load   (mcause=5, mtval=0x80000000; o fault intencional da task 2)
  1 × m_timer      (async:1, mcause=0x80000007; a preempção da task 3 — trap de hardware)
  0 × illegal_instruction · 0 × irq de loop

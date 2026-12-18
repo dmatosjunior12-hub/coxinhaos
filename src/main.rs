@@ -29,10 +29,10 @@ mod platform;
 use arch::riscv32::Riscv32;
 use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
 use kernel::{
-    FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
-    FLAG_WAIT_IRQ, IPC_BLOCK_SIZE, MAX_TASKS, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK,
+    FLAG_CLOCK, FLAG_SLEEP, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
+    IPC_BLOCK_SIZE, MAX_TASKS, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK,
 };
-use platform::qemu_virt::{CLINT, IRQ_MTI, MTIME, MTIMECMP, TICKS_PER_MS, UART0};
+use platform::qemu_virt::UART0;
 use platform::{CurrentPlatform, Platform};
 
 // ---------------------------------------------------------------------------
@@ -71,6 +71,8 @@ pub const JOB_REPORT: usize = 0;
 pub const JOB_SPIN: usize = 1;
 pub const JOB_LOOP2: usize = 2; // duas rodadas: usado no teste de round-robin
 pub const JOB_YIELD: usize = 3; // cede a vez na entrada: testa o YIELD sem DEFER
+/// >= 100: a tarefa dorme (job - 100) ms, depois reporta ao supervisor.
+pub const JOB_SLEEP_BASE: usize = 100;
 // prioridade das tarefas de runtime (0 = maior; o supervisor é 4)
 pub const PRIO_WORKER: usize = 8;
 
@@ -87,8 +89,7 @@ pub const ACK_TAG: usize = 0xDEAD_BEEF;
 const TIMER_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
     .region(0, TASK_TIMER_TEXT, PAGE, PMP_R | PMP_X)
     .region(1, TASK_TIMER_DATA, PAGE, PMP_R | PMP_W)
-    .region(2, TASK_TIMER_STACK, PAGE, PMP_R | PMP_W)
-    .region(3, CLINT, 0x10000, PMP_R | PMP_W);
+    .region(2, TASK_TIMER_STACK, PAGE, PMP_R | PMP_W);
 
 const UART_PMP: ArchPmpConfig = ArchPmpConfig::EMPTY
     .region(0, TASK_UART_TEXT, PAGE, PMP_R | PMP_X)
@@ -275,7 +276,6 @@ pub extern "C" fn coxinha_boot() -> ! {
     ] {
         kernel::grant_send(from, to);
     }
-    kernel::grant_irq(TIMER, IRQ_MTI);
     // blocos zero-copy iniciais: app fala com a UART (bloco 0); timer guarda
     // o watchdog no bloco 1 (mantem a posse: a UART so le durante o print);
     // test usa o bloco 2 para o relatorio
@@ -319,40 +319,17 @@ unsafe fn sys_call(
     (r0, r1, r2, r3, r4, r5)
 }
 
-/// WAIT_IRQ: bloqueia a tarefa até a IRQ `irq` disparar (o kernel desarma a
-/// fonte no hardware e acorda com a0=status).
+/// SYS_SLEEP: bloqueia `ms` ms; o kernel agenda o prazo, arma o comparador e
+/// acorda no prazo com a0=status. `a5=NO_BLOCK` (sem bloco zero-copy envolvido).
 #[inline(always)]
-unsafe fn wait_irq(irq: usize) {
-    let req = (FLAG_WAIT_IRQ << 8) | irq;
-    let _ = sys_call(req, 0, 0, 0, 0, NO_BLOCK as usize);
+unsafe fn sys_sleep(ms: usize) -> usize {
+    sys_call(FLAG_SLEEP << 8, ms, 0, 0, 0, NO_BLOCK as usize).0 & 0xFF
 }
 
 #[inline(always)]
 unsafe fn uart_putc(c: u8) {
     while read_volatile((UART0 + 5) as *const u8) & 0x20 == 0 {}
     write_volatile(UART0 as *mut u8, c);
-}
-
-/// Programa `mtimecmp = mtime + ms`. Ordem do CLINT em RV32: hi=MAX antes do
-/// lo evita match espúrio; relê o lo se o hi virar. N3: `ms` e os ticks sao
-/// u64 (ms * 10 MHz cabe ate ~58 mil anos) — nada trunca, nada satura em 429 s.
-#[inline(always)]
-unsafe fn arm_timer(ms: u64) {
-    let mt = MTIME as *const u32;
-    let cmp = MTIMECMP as *mut u32;
-    let mut hi = read_volatile(mt.add(1));
-    let mut lo = read_volatile(mt);
-    let hi2 = read_volatile(mt.add(1));
-    if hi2 != hi {
-        hi = hi2;
-        lo = read_volatile(mt);
-    }
-    let ticks = ms.wrapping_mul(TICKS_PER_MS as u64); // 64 bits: 1 h = 3.6e10 ticks ok
-    let (nlo, carry) = lo.overflowing_add(ticks as u32);
-    let nhi = hi.wrapping_add((ticks >> 32) as u32).wrapping_add(carry as u32);
-    write_volatile(cmp.add(1), u32::MAX);
-    write_volatile(cmp, nlo);
-    write_volatile(cmp.add(1), nhi);
 }
 
 /// Copia uma string NUL-terminated para o bloco `blk` do pool zero-copy.
@@ -392,8 +369,8 @@ pub extern "C" fn task_timer() -> ! {
             continue; // so devolucao do bloco 1 pela UART
         }
         let sender = r0 >> 8;
-        unsafe { arm_timer(ms as u64) };
-        unsafe { wait_irq(IRQ_MTI as usize) }; // kernel desarma o CLINT antes de acordar
+        // o kernel agenda o prazo, arma o comparador e acorda com a0=status
+        unsafe { sys_sleep(ms) };
         // N1: o watchdog NAO e "kind == REQ_WATCHDOG" (isso imprimia sempre).
         // Sonda o cliente com o reply: so ST_DEAD (task faulted) liga o alarme.
         let _ = kind;
@@ -521,6 +498,10 @@ pub extern "C" fn task_test() -> ! {
 static SUP_OK: [u8; 97] = *b"[stage1] RR 6,7,6,7 ok; yield 2o antes ok; reciclagem 5 ok; kill/ST_DEAD ok; 16 TCBs -> ST_BUSY\n\0";
 #[unsafe(link_section = ".task_sup.data")]
 static SUP_FAIL: [u8; 55] = *b"[stage1] FALHA em RR/yield/reciclagem/kill/probe/busy\n\0";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_OK4: [u8; 54] = *b"[stage4] clock ok; sono 30/10/20 acordou 10/20/30 ok\n\0";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_FAIL4: [u8; 30] = *b"[stage4] FALHA em clock/sono\n\0";
 
 #[unsafe(link_section = ".task_sup.text")]
 #[no_mangle]
@@ -599,6 +580,33 @@ pub extern "C" fn task_sup() -> ! {
             ok &= (from >> 8) == id;
         }
         ok &= (sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, PRIO_WORKER, 0, 0, 0).0 & 0xFF) == ST_BUSY;
+        // mata todos 5..15 para liberar slots (estao Blocked esperando reply)
+        for i in 5..MAX_TASKS {
+            sys_call((FLAG_TASK_KILL << 8) | i, 0, 0, 0, 0, 0);
+        }
+        // (8) Estagio 4: CLOCK monotono + SLEEP fora de ordem (30,10,20 -> acorda 10,20,30)
+        let (_, c1l, c1h, _, _, _) = sys_call(FLAG_CLOCK << 8, 0, 0, 0, 0, 0);
+        let t1 = ((c1h as u64) << 32) | (c1l as u64);
+        sys_call((FLAG_SLEEP << 8) | 0, 50, 0, 0, 0, 0); // dorme 50 ms
+        let (_, c2l, c2h, _, _, _) = sys_call(FLAG_CLOCK << 8, 0, 0, 0, 0, 0);
+        let t2 = ((c2h as u64) << 32) | (c2l as u64);
+        ok &= t2 > t1; // clock monotono
+        // 3 workers dormem 30, 10, 20 ms (fora de ordem); acordam 10, 20, 30
+        let s1 = sys_call(FLAG_TASK_CREATE << 8, JOB_SLEEP_BASE + 30, PRIO_WORKER, 0, 0, 0).0 >> 8;
+        let s2 = sys_call(FLAG_TASK_CREATE << 8, JOB_SLEEP_BASE + 10, PRIO_WORKER, 0, 0, 0).0 >> 8;
+        let s3 = sys_call(FLAG_TASK_CREATE << 8, JOB_SLEEP_BASE + 20, PRIO_WORKER, 0, 0, 0).0 >> 8;
+        // Deve receber na ordem: s2 (10 ms), s3 (20 ms), s1 (30 ms)
+        let (from, id, _, _, _, _) = sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        ok &= id == s2;
+        sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
+        let (from, id, _, _, _, _) = sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        ok &= id == s3;
+        sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
+        let (from, id, _, _, _, _) = sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        ok &= id == s1;
+        sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
+        put_block(3, if ok { SUP_OK4.as_ptr() } else { SUP_FAIL4.as_ptr() });
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
         // libera quem ficou esperando reply (5..15) e o kernel chega ao repouso.
         for i in 5..MAX_TASKS {
             sys_call((FLAG_SEND << 8) | i, 0, 0, 0, 0, NO_BLOCK as usize);
@@ -618,6 +626,13 @@ pub extern "C" fn task_sup() -> ! {
 #[no_mangle]
 pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
     unsafe {
+        if job >= JOB_SLEEP_BASE {
+            let ms = job - JOB_SLEEP_BASE;
+            sys_call((FLAG_SLEEP << 8) | 0, ms, 0, 0, 0, 0); // dorme ms ms
+            sys_call(((FLAG_SEND | FLAG_RECV) << 8) | SUP, id, job, 0, 0, NO_BLOCK as usize);
+            sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, 0);
+            loop {}
+        }
         if job == JOB_SPIN {
             loop {}
         }

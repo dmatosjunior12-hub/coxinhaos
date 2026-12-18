@@ -33,7 +33,7 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 * **Aceite**: W6/W7 na mesma prioridade relatam 6,7,6,7; a mutação que volta a escolher
   `READY[p].trailing_zeros()` puro dá 6,6,7,7 → linha `FALHA` no QEMU.
 
-## Estágio 1 — em andamento (fatia 3: YIELD e reciclagem)
+## Estágio 1 — em andamento (fatias 3 e 4)
 
 * **YIELD sem `DEFER`**: ceder a vez é só puxar o cursor para trás (`CURSOR[p] = cur`); a tarefa
   continua pronta e o `pick()` escolhe o próximo id do mesmo nível (roda para o topo no fim).
@@ -48,6 +48,25 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 * **Aceite**: a tarefa criada com `JOB_YIELD` cede na entrada e a seguinte, que não cede, relata
   primeiro; depois da morte do 5, a criação seguinte devolve o id 5 (reciclagem); com os 16 TCBs
   ocupados, a criação seguinte → `ST_BUSY`.
+
+### Fatia 4 — `SYS_CLOCK` / `SYS_SLEEP` (tickless)
+
+* **O relógio é do kernel**: `CLOCK` lê `mtime` (64 bits em `hi`/`lo`, sem rasgo de leitura) e
+  devolve `OK` com o valor em `a1`/`a2`. `SLEEP(ms)` calcula `mtime + ms × TICKS_PER_MS`, grava o
+  prazo na fila estática de 8 slots, bloqueia a tarefa e **arma o comparador só no menor prazo**.
+* **Quem acorda**: o handler da IRQ do timer desperta todos com `deadline <= mtime` e rearma no
+  próximo prazo. `kill`/fault de quem dorme devolve o slot. Sem tick periódico: se a única tarefa
+  pronta é quem dorme, o kernel faz `wfi` — `has_waiter()` passou a contar `Op::Sleep`.
+* **A IRQ do timer saiu do U-mode**: a task TIMER não tem MMIO do CLINT no PMP nem `IRQ_MASK` para
+  MTI; ela dorme por `SYS_SLEEP` e responde no prazo. `wait_irq` saiu do demo (a syscall `WAIT_IRQ`
+  continua no kernel, sem demonstração).
+* **`m_timer` no `-d int` mede trap entregue, não prazo vencido**: `mstatus.MIE` só mascara
+  interrupção em M-mode, então todo prazo que vence com a CPU no `schedule()`/`wfi` é resolvido por
+  poll de `mip & mie` e não aparece no log do QEMU. Só o prazo que vence com U-mode rodando (400 ms,
+  preemptando a task 3) vira trap — por isso `m_timer=1` é o valor correto nesta demo.
+* **Aceite**: três sleeps criados **fora de ordem** (30, 10, 20 ms) acordam na ordem 10, 20, 30 e
+  relatam o relógio lido no wake (`[stage4] clock ok; sono 30/10/20 acordou 10/20/30 ok`); duas
+  execuções idênticas; `user_ecall=183`, `fault_load=1`, `illegal_instruction=0`, exit 0.
 
 ## Como rodar
 
@@ -88,6 +107,8 @@ cargo build --release --no-default-features
 | `[app] Ola do U-mode! ... bloco zero-copy 0` | mensagem atravessou o `.ipc_pool` sem copia, impressa pela UART em U-mode |
 | `FAULT task 2 mcause=5 ... mtval=0x80000000` | load access por PMP no kernel; fault handler mata so a task 2 |
 | `[test] ... t0 preservado (ok)` | contexto restaurado integralmente apos preempcao |
+| `[stage1] RR 6,7,6,7 ok; ... 16 TCBs -> ST_BUSY` | round-robin por cursor, YIELD sem `DEFER`, reciclagem de slot `Dead` e tabela cheia |
+| `[stage4] clock ok; sono 30/10/20 acordou 10/20/30 ok` | `SYS_CLOCK` monotônico e `SYS_SLEEP` acordando por prazo, não por ordem de criação |
 | `[timer->uart] watchdog: ... SEGUE VIVO` | isolamento: kernel/timer/uart sobrevivem à falha da task 2 |
 | `ready_bitmap=0 ... shutdown limpo` | repouso detectado, desligamento com `FINISHER_PASS` (exit 0) |
 
@@ -95,8 +116,8 @@ cargo build --release --no-default-features
 
 1. **Build sem warnings**: `cargo build --release` e `cargo build --release --no-default-features` limpos (zero warnings).
 2. **QEMU determinístico vs referência**: saida idêntica a `docs/saida_esperada.txt` em duas execucoes consecutivas.
-3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz 159 `user_ecall` (o CI aceita a faixa 60..250, porque o numero muda a cada fatia da demo) + exatamente 1 `fault_load` + 1 `m_timer` async; zero `illegal_instruction`; zero IRQ em loop.
-4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `wait_irq(39)` → `ST_BAD`; `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`.
+3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz 183 `user_ecall` (o CI aceita a faixa 60..250, porque o numero muda a cada fatia da demo) + exatamente 1 `fault_load` + 1 `m_timer` async — o unico prazo que vence com U-mode rodando, o de 400 ms; os demais sao poll de `mip & mie` com `MIE=0` no M-mode e nao geram trap; zero `illegal_instruction`; zero IRQ em loop.
+4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`; e, agora sem demo que use `WAIT_IRQ`, `wait_irq(irq>=32)` → `ST_BAD` fica como mutação **opcional** (a syscall continua no kernel, mas nenhuma tarefa a chama).
 
 ## Métricas e limites (não misturar)
 

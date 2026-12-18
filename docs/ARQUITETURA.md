@@ -33,8 +33,8 @@
              ┌────────────────────────────┼────────────────────────────┐
              ▼                            ▼                            ▼
         .task_timer                  .task_uart                    .task_app
-        PMP: RX data stack +          PMP: RX data stack +          PMP: RX data stack
-        CLINT 64K RW                  UART0 4K RW                    (nenhum MMIO)
+        PMP: RX data stack            PMP: RX data stack +          PMP: RX data stack
+        (nenhum MMIO)                 UART0 4K RW                    (nenhum MMIO)
 ```
 
 Propriedades centrais:
@@ -46,7 +46,7 @@ Propriedades centrais:
 | Escalonamento O(1) | `LEVELS.trailing_zeros()` (nível mais alto) + cursor round-robin entre iguais |
 | Kernel sem pilha por tarefa | TrapFrame vive no TCB; pilha única `KERNEL_STACK` 4 KiB |
 | Kernel sem bloqueio interno | `Op` de 1 byte no TCB (continuação stackless) |
-| Tickless | sem tick, sem contador: `wfi` no M-mode até `mip & mie != 0` |
+| Tickless | sem tick, sem contador: `wfi` no M-mode até `mip & mie != 0`; o relógio é do kernel — `mtimecmp` é armado só no menor prazo da fila de 8 sleeps (`SYS_CLOCK`/`SYS_SLEEP`) |
 | Zero-copy IPC | 16 blocos NAPOT de 256 B; posse PMP move com o `SEND` |
 | Recuperação de falhas | `handle_task_fault`: mata só a tarefa, libera recursos, segue |
 
@@ -58,7 +58,7 @@ Propriedades centrais:
 |---|---:|---:|---|---|
 | kernel `.text/.rodata/.data/.bss` | 0x80000000 | ≤ 60 KiB | **nenhum** | código/dados do kernel, TCB_TABLE, READY |
 | `.kernel_stack` | 0x8000F000 | 4 KiB | **nenhum** | pilha única do M-mode |
-| `.task_timer.text` | 0x80010000 | 4 KiB | RX | driver de timer |
+| `.task_timer.text` | 0x80010000 | 4 KiB | RX | timer: dorme por `SYS_SLEEP`, sem MMIO |
 | `.task_timer.data` | 0x80011000 | 4 KiB | RW | WATCH_TEXT (103 B) |
 | `.task_timer.stack` | 0x80012000 | 4 KiB | RW | pilha da task 0 (topo 0x80013000) |
 | `.task_uart.text` | 0x80013000 | 4 KiB | RX | driver de UART |
@@ -76,7 +76,7 @@ Propriedades centrais:
 
 | Periférico | Endereço | Janela PMP da tarefa | Dono |
 |---|---:|---|---|
-| CLINT (msip/mtimecmp/mtime) | 0x02000000 | NAPOT 64 KiB RW | task 0 |
+| CLINT (msip/mtimecmp/mtime) | 0x02000000 | — (só o kernel) | kernel (`SYS_CLOCK`/`SYS_SLEEP`) |
 | UART0 (16550) | 0x10000000 | NAPOT 4 KiB RW | task 1 |
 | PLIC | 0x0C000000 | — (só o kernel) | kernel |
 | sifive_test (poweroff) | 0x00100000 | — (só o kernel) | kernel |
@@ -90,7 +90,7 @@ Propriedades centrais:
 | 0 | timer.text RX | uart.text RX | app.text RX | test.text RX |
 | 1 | timer.data RW | uart.data RW | app.data RW | test.data RW |
 | 2 | timer.stack RW | uart.stack RW | app.stack RW | test.stack RW |
-| 3 | CLINT 64 KiB RW | UART0 4 KiB RW | *(OFF)* | *(OFF)* |
+| 3 | *(OFF)* | UART0 4 KiB RW | *(OFF)* | *(OFF)* |
 | 4 | bloco 1 (watchdog) RW | *(OFF → recebe no SEND)* | bloco 0 (msg) RW | bloco 2 (relatório) RW |
 | 5–7 | livres (posse móvel) | livres | livres | livres |
 
@@ -137,14 +137,14 @@ static mut IRQ_LATCH: u32;               // IRQs chegadas antes de um WAIT_IRQ
 | `a1..a4` | payload (4 palavras) | payload do remetente |
 | `a5` | bloco zero-copy (0..15) ou 0xFF | bloco recebido |
 
-`flags`: `SEND=1`, `RECV=2`, `WAIT_IRQ=4`. `status`: `OK=0`, `DEAD=1`, `BAD=2`,
+`flags`: `SEND=1`, `RECV=2`, `WAIT_IRQ=4`; `CLOCK=128`, `SLEEP=256`. `status`: `OK=0`, `DEAD=1`, `BAD=2`,
 `BUSY=3` (caixa cheia; `a3=MBOX_TAG`), `DENIED=4` (sem capacidade).
 
 **Capacidades estáticas** (const-assadas no boot, testadas por AND em O(1)):
 `SEND_MASK[t]` = bitmask de destinos que `t` pode endereçar; `IRQ_MASK[t]` = bitmask de IRQs
 em que `t` pode fazer `WAIT_IRQ`. Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
 Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks devolvem o bloco); TEST→{UART};
-`IRQ_MASK[TIMER]` = 1<<7 (só o driver de timer pode esperar o MTI — o app não pode roubar a IRQ).
+`IRQ_MASK` para o MTI ficou **vazio**: o timer é do kernel (`CLOCK`/`SLEEP`), nenhuma tarefa pode esperar a IRQ 7.
 
 | Combinação | Semântica |
 |---|---|

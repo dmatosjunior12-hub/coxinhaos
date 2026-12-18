@@ -7,6 +7,7 @@
 [coxinhaos] -> task marcada Faulted e fora do ready_bitmap
 [coxinhaos] -> kernel, timer, uart e test SEGUEM VIVOS (isolamento por hardware)
 [test] preempcao de hardware no meio do loop quente: t0 preservado (ok)
+[stage4] clock ok; sono 30/10/20 acordou 10/20/30 ok
 [stage1] RR 6,7,6,7 ok; yield 2o antes ok; reciclagem 5 ok; kill/ST_DEAD ok; 16 TCBs -> ST_BUSY
 [timer->uart] watchdog: a task 2 morreu no PMP fault e o sistema SEGUE VIVO: timer, uart e kernel ok!
 

@@ -49,7 +49,7 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
          └───────────────────────────────────────────────────────────────┘
 ```
 
-| Arquivo | Papel | Linhas efetivas |
+| Arquivo | Papel | Linhas totais (wc -l) |
 |---|---|---:|
 | `crates/arch/src/lib.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture`, constantes ABI | 192 |
 | `crates/arch-riscv/src/lib.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, shutdown, `set_ipc_block_owner` | 155 |
@@ -57,12 +57,12 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
 | `crates/console/src/lib.rs` | Console do kernel (M-mode): UART0 polled, fault, preempção, fim (fora do orçamento do núcleo) | 83 |
 | `src/main.rs` | Boot estático + 5 tarefas U-mode (timer/uart/app/test/supervisor) + `panic_handler` | 691 |
 
-**Núcleo (arch + kernel): 673 linhas efetivas**, sem contar comentários e linhas em branco.
+**SLOC do núcleo (cloc): 673**, abrangendo `crates/kernel`, `crates/arch-riscv`, `crates/platform-qemu`, `crates/platform` e `crates/arch`. Exclui comentários, linhas em branco e `crates/console` (fora do orçamento do núcleo).
 
 ### Contagem
 
-`crates/arch/src/lib.rs` 192 · `crates/arch-riscv/src/lib.rs` 155 · `crates/kernel/src/lib.rs` 486 → **673 efetivas** (v0.1 tinha 414; v0.2 tinha 484; v0.3 reorganizou em workspace multi-crate).
-O crescimento (+89 vs v0.2) é o preço da errata de revisão: capacidades estáticas (A4), anti-aliasing em `with_tcb` (M4), checagem de slot de bloco (M2), mailbox `ST_BUSY` (M1), `spawn` que zera o TCB (M3), disciplina `mscratch=0`/park de hart (M5), read-back de IRQ (M6), `shutdown(ok)` (A3), direct-switch sem inversão de prioridade (A2), mais a mudança de layout de ficheiros para workspace. Nada foi cortado em troca. O `src/main.rs` (691 totais) é BSP + demo e fica fora da contagem do núcleo.
+`crates/arch/src/lib.rs` 192 · `crates/arch-riscv/src/lib.rs` 155 · `crates/kernel/src/lib.rs` 486 → 833 linhas totais nestes três ficheiros. O SLOC de 673 (cloc) soma as cinco crates do escopo do kernel, não apenas estas três.
+O crescimento (+189 vs v0.2: 673 − 484) é o preço da errata de revisão: capacidades estáticas (A4), anti-aliasing em `with_tcb` (M4), checagem de slot de bloco (M2), mailbox `ST_BUSY` (M1), `spawn` que zera o TCB (M3), disciplina `mscratch=0`/park de hart (M5), read-back de IRQ (M6), `shutdown(ok)` (A3), direct-switch sem inversão de prioridade (A2), mais a mudança de layout de ficheiros para workspace. Nada foi cortado em troca. O `src/main.rs` (691 totais) é BSP + demo e fica fora da contagem do núcleo.
 
 ---
 
@@ -265,12 +265,12 @@ cargo build --release --no-default-features   # sem a linha PREEMPT; resto idên
 | Evento | O que prova |
 |---|---|
 | `boot ok` | kernel inicializou `mtvec`/`mie`/`mcounteren`, desarmou o `mtimecmp` (reset = 0 dispararia MTIP eterno) e `mhartid != 0` fica parqueado em `wfi` |
-| `PREEMPT task 3 ... IRQ 7 (MPP=U)` | o MTIP do CLINT **preemptou o U-mode** pelo vetor de trap (trap assíncrono de hardware, não poll; timer gerenciado pelo kernel via `SLEEP`, sem driver em U-mode) |
+| `PREEMPT task 3 ... IRQ 7 (MPP=U)` | o MTIP do CLINT **preemptou o U-mode** pelo vetor de trap (trap assíncrono de hardware, não poll; o timer existe como tarefa 0 em U-mode, mas acessa o CLINT apenas via syscall `SLEEP` do kernel, sem acesso direto) |
 | `[app] Ola do U-mode!...` | a mensagem atravessou **bloco zero-copy 0** (256 B) e foi impressa pela task 1 em U-mode via MMIO direto na UART0 |
 | `FAULT task 2 mcause=5 (load access...) mtval=0x80000000` | a leitura de `0x80000000` casou load access fault **por PMP** (fault handler separado) |
 | `task marcada Faulted e fora do ready_bitmap` | escalonador seguiu com `ready_bitmap` sem a task 2 |
 | `[test] ... t0 preservado (ok)` | o padrão preso em `t0` sobreviveu à preempção (regressão do bug A1) |
-| `[timer->uart] watchdog...` | a IRQ do timer disparou depois do fault, o kernel desarmou o CLINT, acordou o driver 0, que viu `ST_DEAD` na task morta e mandou o watchdog pela UART — **sistema vivo** |
+| `[timer->uart] watchdog...` | a IRQ do timer disparou depois do fault, o kernel desarmou o CLINT, acordou a tarefa 0, que viu `ST_DEAD` na task morta e mandou o watchdog pela UART — **sistema vivo** |
 | `ready_bitmap=0 ... nenhuma task esperando reply ... shutdown limpo` | o kernel detectou **repouso** (todos em `RecvReply(ANY)` ou mortos) e desligou com `FINISHER_PASS`. Se houvesse task bloqueada esperando reply concreto (deadlock), imprimiria `DEADLOCK` e sairia com **exit 1** (M7) |
 
 Verificação de ausência de loops (opcional):

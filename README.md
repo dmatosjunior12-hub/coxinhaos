@@ -87,7 +87,7 @@ Cada nível é um bitmap de 16 bits; bloquear/acordar é mexer em um bit e o cur
 
 ### 2.2 Tickless com desarme automático de IRQ (blindagem anti-tempestade)
 
-O kernel **não tem contador de ticks nem fila de sono**. O relógio é gerenciado pelo kernel
+O kernel **não tem contador de ticks (tickless)**. O relógio é gerenciado pelo kernel
 via syscall `SLEEP(ms)`: o chamador calcula `mtime + ms × TICKS_PER_MS`, grava o prazo numa
 fila estática de 8 slots, bloqueia e o kernel arma `mtimecmp` só no menor prazo pendente. Se
 não houver nada runnable, o kernel executa **`wfi` em M-mode** (CPU dorme de verdade; zero ticks).
@@ -109,14 +109,16 @@ nunca cresce: todo trap recomeça do topo.
 O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` de 1 byte no TCB:
 
 ```rust
-enum Op { None, RecvReply(u8), Sleep }   // RecvReply(0xFF) = RECV de qualquer um
+enum Op { None, RecvReply(u8), Sleep(u8) }   // RecvReply(0xFF) = RECV de qualquer um
 ```
 
 …e voltar ao laço de despacho. Não há `sleep()`, `yield()` nem continuação de pilha.
 
 ### 2.5 Uma única syscall (`sys_ipc`) + `mepc += 4`
 
-Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`, `SLEEP=256`.
+Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`,
+`TASK_CREATE=8`, `TASK_EXIT=16`, `TASK_KILL=32`, `TASK_YIELD=64`, `CLOCK=128`,
+`SLEEP=256`, `STAT=512`.
 No trap de `ecall` de U-mode (`mcause == 8`) o kernel **soma 4 ao pc salvo antes de retornar**
 (`tcb(cur).tf.pc += 4`), senão a tarefa reexecutaria o mesmo `ecall` infinitamente.
 

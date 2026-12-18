@@ -111,7 +111,7 @@ escritas em `pmpaddr0..7`/`pmpcfg0..1` a cada `context_switch_to`.
 ```
 offset 0     tf: TrapFrame            regs[0..32] (4*i) + pc (128)         132 B
 offset 132   arch: ArchPmpConfig      addr[8] (132..160) + cfg[2] (164,168) 40 B
-offset 172   op: Op                   1 B tag (+1 B payload)  → RecvReply(u8)|Sleep
+offset 172   op: Op                   1 B tag (+1 B payload)  → RecvReply(u8)|Sleep(u8)
 offset 174   state: State             Ready | Blocked | Faulted
 offset 175   mbox_valid, mbox_from, mbox_block ... mbox[4]
 ```
@@ -124,13 +124,15 @@ mutável da configuração PMP const-assada (o kernel a altera só em
 ### 3.2 Estado global do kernel (BSS, ~1,5 KiB)
 
 ```rust
-static mut TCB_TABLE: [TaskControlBlock; 8];
+static mut TCB_TABLE: [TaskControlBlock; 16];
 static mut PRIO: [u8; 16];               // prioridade efetiva (0 = maior)
 static mut READY: [u16; 16];             // READY[p] = bitmap do nível p
 static mut LEVELS: u32;                  // bit p = nível p tem tarefa pronta
 static mut CURSOR: [u8; 16];             // último id despachado em cada nível
 static mut CUR: u8;                      // tarefa ativa
 static mut BLOCK_OWNER: [u8; 16];        // 0xFF = livre
+static mut SLEEPERS: [u64; 8];           // fila de prazos (8 slots)
+static mut SLEEP_WHO: [u8; 8];           // id dono de cada slot
 ```
 
 ### 3.3 ABI de `sys_ipc` (zero-translation)
@@ -141,12 +143,14 @@ static mut BLOCK_OWNER: [u8; 16];        // 0xFF = livre
 | `a1..a4` | payload (4 palavras) | payload do remetente |
 | `a5` | bloco zero-copy (0..15) ou 0xFF | bloco recebido |
 
-`flags`: `SEND=1`, `RECV=2`; `CLOCK=128`, `SLEEP=256`. `status`: `OK=0`, `DEAD=1`, `BAD=2`,
-`BUSY=3` (caixa cheia; `a3=MBOX_TAG`), `DENIED=4` (sem capacidade).
+`flags`: `SEND=1`, `RECV=2`, `TASK_CREATE=8`, `TASK_EXIT=16`, `TASK_KILL=32`,
+`TASK_YIELD=64`, `CLOCK=128`, `SLEEP=256`, `STAT=512`. `status`: `OK=0`, `DEAD=1`,
+`BAD=2`, `BUSY=3` (caixa cheia; `a3=MBOX_TAG`), `DENIED=4` (sem capacidade).
 
 **Capacidades estáticas** (const-assadas no boot, testadas por AND em O(1)):
-`SEND_MASK[t]` = bitmask de destinos que `t` pode endereçar. Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
-Na demo: APP→{TIMER,UART}; TIMER→{APP,UART}; UART→{APP,TIMER,TEST} (acks devolvem o bloco); TEST→{UART};
+`SEND_MASK[t]` = bitmask de destinos que `t` pode endereçar;
+`CREATE_MASK` = quem pode criar tarefas; `KILL_MASK[t]` = quem a tarefa `t` pode matar.
+Sem bit → `ST_DENIED`, sem tocar em estado nenhum.
 `IRQ_MASK` não existe mais: o timer é do kernel (`SLEEP`), nenhuma tarefa espera IRQ.
 
 | Combinação | Semântica |

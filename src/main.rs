@@ -1,11 +1,12 @@
 //! CoxinhaOS — boot estático e demo completa em User Mode (QEMU virt RV32).
 //!
-//! Quatro tarefas U-mode isoladas por PMP, falando só por `sys_ipc` com
-//! capacidades estáticas (`SEND_MASK` / `IRQ_MASK`):
+//! Cinco tarefas U-mode isoladas por PMP, falando só por `sys_ipc` com
+//! capacidades estáticas (`SEND_MASK` / `CREATE_MASK` / `KILL_MASK`), mais um
+//! shell criado em runtime:
 //!
-//! * **Task 0 (timer)**: driver do CLINT por MMIO direto. Recebe pedidos
-//!   (`a1`: tipo, `a2`: ms), programa `mtimecmp` e espera a IRQ. É o dono
-//!   do IRQ 7 (só ele tem `IRQ_MASK` para MTI).
+//! * **Task 0 (timer)**: recebe pedidos (`a1`: tipo, `a2`: ms) e dorme por
+//!   `SLEEP`; quem arma `mtimecmp` é o kernel, dono do CLINT (MMIO só em
+//!   M-mode). O driver não programa mais o comparador.
 //! * **Task 1 (uart)**: driver da UART0 por MMIO direto. Imprime até NUL
 //!   dentro do limite de 256 B do bloco zero-copy (nunca sai do bloco).
 //! * **Task 2 (app)**: pede 400 ms ao timer, escreve a mensagem no bloco 0,
@@ -16,6 +17,12 @@
 //!   confere via asm inline. Um timeslice de 10 ms preempta o loop pelo
 //!   vetor de trap (MTIP em U-mode); se o `t0` do contexto não fosse
 //!   restaurado, o padrão quebraria e a task reportaria FALHA.
+//! * **Task 4 (supervisor)**: cria, cede a vez, mata, sonda e cronometra —
+//!   os estágios 1, 4 e 5 da demo.
+//! * **Shell (runtime, `JOB_SHELL`)**: lê o snapshot do kernel por `STAT`
+//!   (um slot por chamada, valor em `a1`) e devolve `ps`/`free` no bloco que
+//!   o supervisor empresta, provando que o render roda em U-mode sem ver a
+//!   tabela de TCBs.
 
 #![no_std]
 #![no_main]
@@ -29,7 +36,7 @@ mod platform;
 use arch::riscv32::Riscv32;
 use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
 use kernel::{
-    FLAG_CLOCK, FLAG_SLEEP, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
+    FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
     IPC_BLOCK_SIZE, MAX_TASKS, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK,
 };
 use platform::qemu_virt::UART0;
@@ -71,6 +78,7 @@ pub const JOB_REPORT: usize = 0;
 pub const JOB_SPIN: usize = 1;
 pub const JOB_LOOP2: usize = 2; // duas rodadas: usado no teste de round-robin
 pub const JOB_YIELD: usize = 3; // cede a vez na entrada: testa o YIELD sem DEFER
+pub const JOB_SHELL: usize = 4; // shell `ps`/`free`: le o snapshot do kernel (STAT)
 /// >= 100: a tarefa dorme (job - 100) ms, depois reporta ao supervisor.
 pub const JOB_SLEEP_BASE: usize = 100;
 // prioridade das tarefas de runtime (0 = maior; o supervisor é 4)
@@ -156,7 +164,7 @@ pub mod console {
         }
     }
     pub fn boot() {
-        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
+        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode (+ shell) | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
         puts(b"[coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B\n");
     }
     #[cfg(feature = "trace")]
@@ -194,9 +202,9 @@ pub mod console {
     }
     pub fn quiesce(deadlock: bool) {
         if deadlock {
-            puts(b"\n[coxinhaos] DEADLOCK: nenhuma task pronta, nenhuma IRQ pendente, ninguem em WaitIrq, mas ha task bloqueada esperando reply -> shutdown com exit != 0\n");
+            puts(b"\n[coxinhaos] DEADLOCK: nenhuma task pronta, nenhuma IRQ pendente, ninguem dormindo, mas ha task bloqueada esperando reply -> shutdown com exit != 0\n");
         } else {
-            puts(b"\n[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo\n");
+            puts(b"\n[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum prazo pendente, nenhuma task esperando reply: sistema em repouso -> shutdown limpo\n");
         }
     }
     pub fn fatal(cause: usize, tval: usize) {
@@ -346,6 +354,46 @@ unsafe fn put_block(blk: usize, src: *const u8) -> usize {
         }
     }
     i
+}
+
+/// Escreve `s` no bloco `blk` a partir de `at`; devolve a posicao seguinte.
+/// `s` vem sempre de um `static` em `.task_*.data|text`: literal inline cairia
+/// no `.rodata` do kernel, que o PMP da tarefa nega (load access fault).
+#[inline(always)]
+unsafe fn put_str(blk: usize, at: usize, s: &[u8]) -> usize {
+    for (i, &c) in s.iter().enumerate() {
+        put_ch(blk, at + i, c);
+    }
+    at + s.len()
+}
+
+/// Escreve 1 byte no bloco `blk` em `at`.
+#[inline(always)]
+unsafe fn put_ch(blk: usize, at: usize, c: u8) -> usize {
+    write_volatile((IPC_POOL + blk * IPC_BLOCK_SIZE + at) as *mut u8, c);
+    at + 1
+}
+
+/// Escreve `v` em decimal no bloco `blk`. Sem array local: `[0u8; 4]`
+/// chamaria `memset` do kernel e o PMP negaria a execucao.
+#[inline(always)]
+unsafe fn put_dec(blk: usize, at: usize, v: usize) -> usize {
+    let (mut p, mut i) = (1usize, at);
+    while v / p >= 10 { p *= 10 }
+    while p != 0 {
+        i = put_ch(blk, i, b'0' + ((v / p) % 10) as u8);
+        p /= 10;
+    }
+    i
+}
+
+/// Duas letras do `State` no bloco, sem literal e sem lookup: Free (0) e Dead
+/// (4) nao aparecem no `ps`; 1 = "RD", 2 = "BL", 3 = "FA".
+#[inline(always)]
+unsafe fn put_state(blk: usize, at: usize, st: usize) -> usize {
+    let w: u32 = if st == 2 { 0x4C42 } else if st == 3 { 0x4146 } else { 0x4452 };
+    let at = put_ch(blk, at, w as u8);
+    put_ch(blk, at, (w >> 8) as u8)
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +550,15 @@ static SUP_FAIL: [u8; 55] = *b"[stage1] FALHA em RR/yield/reciclagem/kill/probe/
 static SUP_OK4: [u8; 54] = *b"[stage4] clock ok; sono 30/10/20 acordou 10/20/30 ok\n\0";
 #[unsafe(link_section = ".task_sup.data")]
 static SUP_FAIL4: [u8; 30] = *b"[stage4] FALHA em clock/sono\n\0";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_FAIL5: [u8; 40] = *b"[stage5] FALHA em ps/free (shell/STAT)\n\0";
+// textos da linha do stage5, sem NUL (put_str escreve `len` bytes)
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_S5A: [u8; 21] = *b"[stage5] ps/free ok: ";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_S5B: [u8; 8] = *b" slots, ";
+#[unsafe(link_section = ".task_sup.data")]
+static SUP_S5C: [u8; 11] = *b"/16 blocos\n";
 
 #[unsafe(link_section = ".task_sup.text")]
 #[no_mangle]
@@ -607,6 +664,33 @@ pub extern "C" fn task_sup() -> ! {
         sys_call((FLAG_SEND << 8) | (from >> 8), 0, 0, 0, 0, NO_BLOCK as usize);
         put_block(3, if ok { SUP_OK4.as_ptr() } else { SUP_FAIL4.as_ptr() });
         sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
+        // (9) Estagio 5: o shell (task U-mode) le o snapshot do kernel por
+        // STAT, escreve o relatorio no bloco 3 emprestado e devolve bloco +
+        // numeros. O SUP manda a UART imprimir e confere os totais.
+        // Dreno antes do CREATE: com prio 4 o SUP so perde a CPU bloqueando, e
+        // os workers de prio 8 precisam sair por EXIT. 1 ms e sobra; sem isso
+        // o shell cai em qualquer slot livre na hora (6, 7, ...) e a saida
+        // passaria a depender do escalonamento.
+        sys_call((FLAG_SLEEP << 8) | 0, 1, 0, 0, 0, 0);
+        let mut ok5 = true;
+        let sh = sys_call(FLAG_TASK_CREATE << 8, JOB_SHELL, PRIO_WORKER, 0, 0, 0).0 >> 8;
+        sys_call((FLAG_SEND << 8) | sh, 0, 0, 0, 0, 3); // empresta o bloco 3
+        let (from, live, blocks, bad, _, blk) =
+            sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+        ok5 &= (from >> 8) == sh && blk == 3 && bad == 0;
+        ok5 &= live == 5 && blocks == 3; // estaticas sem a app + shell; blocos 1, 2 e 3
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3); // ps/free na UART
+        if ok5 {
+            let mut at = put_str(3, 0, &SUP_S5A);
+            at = put_dec(3, at, live);
+            at = put_str(3, at, &SUP_S5B);
+            at = put_dec(3, at, blocks);
+            at = put_str(3, at, &SUP_S5C);
+            write_volatile((IPC_POOL + 3 * IPC_BLOCK_SIZE + at) as *mut u8, 0);
+        } else {
+            put_block(3, SUP_FAIL5.as_ptr());
+        }
+        sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
         // libera quem ficou esperando reply (5..15) e o kernel chega ao repouso.
         for i in 5..MAX_TASKS {
             sys_call((FLAG_SEND << 8) | i, 0, 0, 0, 0, NO_BLOCK as usize);
@@ -617,6 +701,18 @@ pub extern "C" fn task_sup() -> ! {
         loop {}
     }
 }
+// Textos do shell: moram na pagina da tarefa, nao no `.rodata` do kernel.
+// Sem NUL — `put_str` escreve exatamente `len` bytes.
+#[unsafe(link_section = ".task_worker.text")]
+static SH_PS: [u8; 11] = *b"[shell] ps:";
+#[unsafe(link_section = ".task_worker.text")]
+static SH_FREE: [u8; 15] = *b"\n[shell] free: ";
+#[unsafe(link_section = ".task_worker.text")]
+static SH_BLOCKS: [u8; 12] = *b"/16 blocos, ";
+#[unsafe(link_section = ".task_worker.text")]
+static SH_SLOTS: [u8; 11] = *b"/16 slots, ";
+#[unsafe(link_section = ".task_worker.text")]
+static SH_FAULTED: [u8; 9] = *b" faulted\n";
 
 // ---------------------------------------------------------------------------
 // Worker — código único das tarefas criadas em runtime
@@ -626,6 +722,43 @@ pub extern "C" fn task_sup() -> ! {
 #[no_mangle]
 pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
     unsafe {
+        if job == JOB_SHELL {
+            // (9) shell `ps`/`free`: recebe o bloco 3 emprestado (a5 no RECV),
+            // le um slot por STAT — o valor vem em a1, nao em a0 —, renderiza
+            // no proprio bloco e devolve bloco + numeros ao SUP (dono da UART).
+            let (_, _, _, _, _, blk) =
+                sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+            let mut at = put_str(blk, 0, &SH_PS);
+            let (mut live, mut faulted) = (0usize, 0usize);
+            for i in 0..MAX_TASKS {
+                let (_, r, _, _, _, _) =
+                    sys_call((FLAG_STAT << 8) | i, 0, 0, 0, 0, NO_BLOCK as usize);
+                let (st, pr) = (r & 0xFF, r >> 8);
+                if st == 1 || st == 2 { live += 1 } else if st == 3 { faulted += 1 }
+                if st != 0 && st != 4 {
+                    at = put_ch(blk, at, b' ');
+                    at = put_dec(blk, at, i);
+                    at = put_state(blk, at, st);
+                    at = put_ch(blk, at, b'/');
+                    at = put_dec(blk, at, pr);
+                }
+            }
+            let (_, tlive, blocks, tfree, _, _) =
+                sys_call((FLAG_STAT << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
+            at = put_str(blk, at, &SH_FREE);
+            at = put_dec(blk, at, blocks);
+            at = put_str(blk, at, &SH_BLOCKS);
+            at = put_dec(blk, at, tfree);
+            at = put_str(blk, at, &SH_SLOTS);
+            at = put_dec(blk, at, faulted);
+            at = put_str(blk, at, &SH_FAULTED);
+            write_volatile((IPC_POOL + blk * IPC_BLOCK_SIZE + at) as *mut u8, 0);
+            // a3 = 0 quando os totais do kernel batem com a varredura slot a slot
+            let bad = if tlive == live && live + faulted + tfree == MAX_TASKS { 0 } else { 1 };
+            sys_call((FLAG_SEND << 8) | SUP, tlive, blocks, bad, 0, blk);
+            sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, NO_BLOCK as usize);
+            loop {}
+        }
         if job >= JOB_SLEEP_BASE {
             let ms = job - JOB_SLEEP_BASE;
             sys_call((FLAG_SLEEP << 8) | 0, ms, 0, 0, 0, 0); // dorme ms ms

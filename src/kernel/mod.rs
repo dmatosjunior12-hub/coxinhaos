@@ -5,16 +5,19 @@
 //!   mais alto. Dentro do nível, um cursor roda em round-robin (sem quantum).
 //! * **Stackless**: bloquear = gravar um `Op` (1 byte) no TCB e sair; o
 //!   kernel nunca suspende função no meio.
-//! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `WAIT_IRQ` / `TASK_*` /
-//!   `CLOCK` / `SLEEP`.
+//! * **Uma syscall**: `sys_ipc` com `SEND` / `RECV` / `TASK_*` / `CLOCK` /
+//!   `SLEEP` / `STAT`.
 //! * **Relogio do kernel (tickless)**: `CLOCK` le `mtime`; `SLEEP(ms)` agenda o
 //!   prazo numa fila estatica de 8 slots e arma o comparador so no menor prazo;
 //!   a IRQ do timer acorda quem venceu e rearma no proximo. Sem tick periodico.
 //! * **Direct Process Switch** só quando nenhum nível de prioridade maior tem
 //!   tarefa pronta: `LEVELS & ((1 << PRIO[dst]) - 1) == 0`.
-//! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar) e
-//!   `IRQ_MASK[t]` (quais IRQs `t` pode esperar). Sem máscara → `ST_DENIED`.
+//! * **Capacidades estáticas**: `SEND_MASK[t]` (quem `t` pode endereçar),
+//!   `CREATE_MASK` e `KILL_MASK[t]`. Sem máscara → `ST_DENIED`.
 //! * **Caixa de entrada de 1 slot**: cheia → `ST_BUSY` (nada é transferido).
+//! * **`STAT`**: só o kernel vê a tabela de TCBs; `ps`/`free` leem por aqui,
+//!   um slot por chamada (`a1 = estado | prio << 8`; slot `0xFF` devolve os
+//!   totais em `a1`/`a2`/`a3`). Nada de array em U-mode.
 
 use crate::arch::riscv32::Riscv32;
 use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
@@ -29,13 +32,13 @@ pub const ANY: u8 = 0xFF;
 
 pub const FLAG_SEND: usize = 1;
 pub const FLAG_RECV: usize = 2;
-pub const FLAG_WAIT_IRQ: usize = 4;
 pub const FLAG_TASK_CREATE: usize = 8;
 pub const FLAG_TASK_EXIT: usize = 16;
 pub const FLAG_TASK_KILL: usize = 32;
 pub const FLAG_TASK_YIELD: usize = 64;
 pub const FLAG_CLOCK: usize = 128;
 pub const FLAG_SLEEP: usize = 256;
+pub const FLAG_STAT: usize = 512;
 
 /// Slots da fila de prazos (tarefas dormindo ao mesmo tempo).
 pub const SLEEP_MAX: usize = 8;
@@ -53,7 +56,7 @@ pub const MBOX_TAG: usize = 0x4D42; // a3 padrao no ack de mailbox cheia
 
 /// Continuação de 1 byte: o que a tarefa está esperando.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Op { None, RecvReply(u8), WaitIrq(u8), Sleep(u8) }
+pub enum Op { None, RecvReply(u8), Sleep(u8) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum State { Free, Ready, Blocked, Faulted, Dead }
@@ -100,9 +103,7 @@ static mut LEVELS: u32 = 0;
 static mut CURSOR: [u8; MAX_TASKS] = [0; MAX_TASKS];
 static mut CUR: u8 = 0;
 static mut BLOCK_OWNER: [u8; IPC_BLOCKS] = [NO_OWNER; IPC_BLOCKS];
-static mut IRQ_LATCH: u32 = 0;
 static mut SEND_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
-static mut IRQ_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut CREATE_MASK: u32 = 0;
 static mut KILL_MASK: [u32; MAX_TASKS] = [0; MAX_TASKS];
 static mut TASK_IMAGE: Option<TaskImage> = None;
@@ -243,7 +244,7 @@ pub fn set_task_image(f: TaskImage) { unsafe { TASK_IMAGE = Some(f) } }
 // ---------------------------------------------------------------------------
 
 /// Dispatch. Com `MIE=0` o kernel nunca e preemptido: IRQ e observada por
-/// poll (`mip & mie`). Sem tarefa pronta mas com driver em WaitIrq, a CPU
+/// poll (`mip & mie`). Sem tarefa pronta mas com prazo pendente, a CPU
 /// dorme em `wfi` no M-mode (tickless: sem tick, sem contador).
 pub fn schedule() -> ! {
     loop {
@@ -275,29 +276,18 @@ fn is_deadlocked() -> bool {
     }))
 }
 
+/// Alguem espera prazo (`Op::Sleep`)? Com alguem assim a CPU dorme em `wfi` no
+/// M-mode em vez de considerar o sistema em repouso.
 fn has_waiter() -> bool {
-    (0..MAX_TASKS).any(|i| with_tcb(i, |t| t.state == State::Blocked
-        && matches!(t.op, Op::WaitIrq(_) | Op::Sleep(_))))
+    (0..MAX_TASKS).any(|i| with_tcb(i, |t| t.state == State::Blocked && matches!(t.op, Op::Sleep(_))))
 }
 
-fn wake(irq: u8) -> bool {
-    for i in 0..MAX_TASKS {
-        if with_tcb(i, |t| t.op == Op::WaitIrq(irq) && t.state == State::Blocked) {
-            wake_task(i, ((NO_OWNER as usize) << 8) | ST_OK);
-            return true;
-        }
-    }
-    false
-}
-
+/// A unica IRQ ligada em `mie` e a do timer. Ela chega por trap (U-mode
+/// rodando) ou por poll de `mip & mie` no `schedule`; nos dois casos so ha
+/// prazos a acordar — IRQ sem prazo e ack e segue.
 fn handle_irq(irq: u8) {
     CurrentPlatform::ack_and_mask_irq(irq); // ANTI-TEMPESTADE: desarma antes de acordar
-    let woke = wake(irq);
-    if irq == CurrentPlatform::timer_irq() {
-        sleep_wake(); // acorda os prazos vencidos e rearma no proximo
-    } else if !woke {
-        unsafe { IRQ_LATCH |= 1 << irq }
-    }
+    if irq == CurrentPlatform::timer_irq() { sleep_wake() }
 }
 
 // ---------------------------------------------------------------------------
@@ -334,8 +324,7 @@ pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
 }
 
 /// Tira a tarefa de cena (fault, EXIT ou KILL): fora do READY, libera os
-/// blocos dela, acorda quem esperava reply com ST_DEAD e poda o IRQ_LATCH pelas
-/// capacidades que continuam vivas (M6).
+/// blocos dela e acorda quem esperava reply com ST_DEAD (M6).
 fn reap(id: usize, faulted: bool) {
     let op = with_tcb(id, |t| { let op = t.op; t.state = if faulted { State::Faulted } else { State::Dead }; t.op = Op::None; op });
     if let Op::Sleep(s) = op {
@@ -354,13 +343,21 @@ fn reap(id: usize, faulted: bool) {
             Riscv32::set_ipc_block_owner(b, None);
         }
     }
-    let mut alive = 0u32;
-    for i in 0..MAX_TASKS {
-        if matches!(with_tcb(i, |t| t.state), State::Ready | State::Blocked) {
-            alive |= unsafe { IRQ_MASK[i] };
-        }
-    }
-    unsafe { IRQ_LATCH &= alive };
+}
+
+/// Tarefas vivas (Ready|Blocked) — o que o `ps` lista como processo.
+fn live_tasks() -> usize {
+    (0..MAX_TASKS).filter(|i| matches!(with_tcb(*i, |t| t.state), State::Ready | State::Blocked)).count()
+}
+
+/// Slots reutilizaveis (Free|Dead) — o que o `ps` chama de livre.
+fn free_slots() -> usize {
+    (0..MAX_TASKS).filter(|i| matches!(with_tcb(*i, |t| t.state), State::Free | State::Dead)).count()
+}
+
+/// Blocos zero-copy com dono — numerador do `free`.
+fn blocks_used() -> usize {
+    (0..IPC_BLOCKS).filter(|b| unsafe { BLOCK_OWNER[*b] } != NO_OWNER).count()
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +374,7 @@ fn sys_ipc(cur: usize) {
     // N7: flags==0 ou bits desconhecidos: se cair fora, a0 volta INALTERADO e
     // o chamador leria "status" = destino. Resposta explicita: ST_BAD.
     if flags == 0
-        || flags & !(FLAG_SEND | FLAG_RECV | FLAG_WAIT_IRQ | FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD | FLAG_CLOCK | FLAG_SLEEP) != 0
+        || flags & !(FLAG_SEND | FLAG_RECV | FLAG_TASK_CREATE | FLAG_TASK_EXIT | FLAG_TASK_KILL | FLAG_TASK_YIELD | FLAG_CLOCK | FLAG_SLEEP | FLAG_STAT) != 0
     {
         set_a0(cur, ST_BAD);
         return;
@@ -400,25 +397,16 @@ fn sys_ipc(cur: usize) {
         return;
     }
 
-    if flags & FLAG_WAIT_IRQ != 0 {
-        // N4: só IRQ representavel no latch de 32 bits; irq>=32 faria
-        // `1 << irq` girar o shift (debug: panic; release: mascara -> bit de
-        // outra IRQ, consumindo latch alheio).
-        if target >= 32 {
-            set_a0(cur, ST_BAD);
-            return;
+    if flags == FLAG_STAT {
+        // STAT: por slot devolve estado|prio<<8 em a1; slot 0xFF devolve os totais.
+        if target >= MAX_TASKS {
+            let (live, blocks, free) = (live_tasks(), blocks_used(), free_slots());
+            with_tcb(cur, |t| { t.tf.regs[A1] = live; t.tf.regs[A2] = blocks; t.tf.regs[A3] = free; });
+        } else {
+            let (st, pr) = with_tcb(target, |t| (t.state as usize, unsafe { PRIO[target] } as usize));
+            with_tcb(cur, |t| t.tf.regs[A1] = st | (pr << 8));
         }
-        let irq = target as u8;
-        if unsafe { IRQ_MASK[cur] } & (1 << irq) == 0 {
-            set_a0(cur, ST_DENIED); // sem capacidade p/ essa IRQ
-            return;
-        }
-        if unsafe { IRQ_LATCH & (1 << irq) } != 0 {
-            unsafe { IRQ_LATCH &= !(1 << irq) };
-            set_a0(cur, ST_OK);
-            return;
-        }
-        block(cur, Op::WaitIrq(irq));
+        set_a0(cur, ST_OK);
         return;
     }
 

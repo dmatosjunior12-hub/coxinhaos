@@ -19,11 +19,11 @@ $ cargo run --release
 [test] preempcao de hardware no meio do loop quente: t0 preservado (ok)
 [timer->uart] watchdog: a task 2 morreu no PMP fault e o sistema SEGUE VIVO: timer, uart e kernel ok!
 
-[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum WaitIrq, nenhuma task esperando reply: sistema em repouso -> shutdown limpo
+[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum prazo pendente, nenhuma task esperando reply: sistema em repouso -> shutdown limpo
 ```
 
 A demo inteira roda em **U-mode**: 5 tarefas de boot (e 11 criadas em runtime) isoladas por PMP que só falam por uma única syscall,
-com capacidades estáticas (`SEND_MASK`/`IRQ_MASK`). A task 2 morre de propósito lendo `0x80000000`
+com capacidades estáticas (`SEND_MASK`). A task 2 morre de propósito lendo `0x80000000`
 (RAM do kernel); o fault handler a remove do `ready_bitmap` e o resto do sistema — kernel, driver
 de timer, driver de UART e task de teste — continua vivo e termina o trabalho sozinho. A task 3 é
 um teste de regressão vivo: um loop quente com um padrão preso em `t0` é **preemptado de verdade**
@@ -37,35 +37,34 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
  U-mode  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
          │ task 0 TIMER │ │ task 1 UART  │ │ task 2 APP   │ │ task 3 TEST  │
          │ prio 0 (max) │ │ prio 1       │ │ prio 2       │ │ prio 3       │
-         │ MMIO: CLINT  │ │ MMIO: UART0  │ │ sem MMIO     │ │ sem MMIO     │
+         │ sem MMIO     │ │ MMIO: UART0  │ │ sem MMIO     │ │ sem MMIO     │
          └──────┬───────┘ └──────┬───────┘ └──────┬───────┘ └──────┬───────┘
                 │        sys_ipc (a0..a5, ecall)  │                │
  ───────────────┼───────────────┼────────────────┼────────────────┼─────────
  M-mode  ┌──────▼───────────────▼────────────────▼────────────────▼───────┐
          │  coxinha_trap → sys_ipc / handle_irq / fault handler          │
          │  LEVELS/READY[16] ── pick(): nível + cursor (RR, sem quantum) │
-         │  TCB_TABLE[16] (TrapFrame + PMP const-baked + Op 1 B)         │
+         │  TCB_TABLE[16] (TrapFrame + PMP const-baked + Op)             │
          │  .ipc_pool: 16 blocos NAPOT de 256 B (posse móvel)            │
          └───────────────────────────────────────────────────────────────┘
 ```
 
-| Arquivo | Papel | Linhas efetivas |
+| Arquivo | Papel | Linhas totais (wc -l) |
 |---|---|---:|
-| `src/arch/mod.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture` | 63 |
-| `src/arch/riscv32.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, shutdown | 139 |
-| `src/kernel/mod.rs` | Núcleo agnóstico: escalonador, `sys_ipc`, capacidades, fault handler, IRQ, bloco zero-copy | 379 |
-| `src/main.rs` | Boot estático + as 5 tarefas U-mode de boot (timer/uart/app/test/supervisor) + console do kernel | 449 |
+| `crates/arch/src/lib.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture`, constantes ABI | 192 |
+| `crates/arch-riscv/src/lib.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, `set_ipc_block_owner` | 155 |
+| `crates/kernel/src/lib.rs` | Núcleo agnóstico: escalonador, `sys_ipc`, capacidades, fault handler, IRQ, bloco zero-copy, `tcb_table()` | 486 |
+| `crates/platform/src/lib.rs` | `trait Platform`: relógio, timer, ack de IRQ, shutdown | 29 |
+| `crates/platform-qemu/src/lib.rs` | Backend QEMU `virt` (CLINT, `sifive_test`) | 96 |
+| `crates/console/src/lib.rs` | Console do kernel (M-mode): UART0 polled, fault, preempção, fim (fora do orçamento do núcleo) | 83 |
+| `src/main.rs` | Boot estático + 5 tarefas U-mode de boot (timer/uart/app/test/supervisor) + tarefas de runtime (shell `ps`/`free`) + `panic_handler` | 691 |
 
-**Núcleo (arch + kernel): 581 linhas efetivas**, sem contar comentários e linhas em branco.
+**SLOC do núcleo (cloc): 673**, abrangendo `crates/kernel`, `crates/arch-riscv`, `crates/platform-qemu`, `crates/platform` e `crates/arch`. Exclui comentários, linhas em branco e `crates/console` (fora do orçamento do núcleo).
 
 ### Contagem
 
-`arch/mod.rs` 63 · `arch/riscv32.rs` 139 · `kernel/mod.rs` 379 → **581 efetivas** (v0.1 tinha 414; v0.2 tinha 484).
-O crescimento (+70) é o preço da errata de revisão: capacidades estáticas (A4), anti-aliasing em
-`with_tcb` (M4), checagem de slot de bloco (M2), mailbox `ST_BUSY` (M1), `spawn` que zera o TCB
-(M3), disciplina `mscratch=0`/park de hart (M5), read-back de IRQ (M6), `shutdown(ok)` (A3) e
-direct-switch sem inversão de prioridade (A2). Nada foi cortado em troca. O `src/main.rs`
-(342 efetivas) é BSP + demo e fica fora da contagem do núcleo.
+`crates/arch/src/lib.rs` 192 · `crates/arch-riscv/src/lib.rs` 155 · `crates/kernel/src/lib.rs` 486 → 833 linhas totais nestes três ficheiros. O SLOC de 673 (cloc) soma as cinco crates do escopo do kernel, não apenas estas três.
+O salto sobre a v0.2 (484, só kernel+arch) vem do Estágio 1 (tarefas de runtime, `SLEEP`/`CLOCK`/`STAT`, prioridades) e da camada `platform`, além da errata. Evolução por fatia: `docs/STATUS.md`. O `src/main.rs` (691 totais) é BSP + demo e fica fora da contagem do núcleo.
 
 ---
 
@@ -87,19 +86,14 @@ Cada nível é um bitmap de 16 bits; bloquear/acordar é mexer em um bit e o cur
 
 ### 2.2 Tickless com desarme automático de IRQ (blindagem anti-tempestade)
 
-O kernel **não tem contador de ticks nem fila de sono**. Quem conhece o hardware de timer é a
-task 0 (driver em U-mode, MMIO direto no CLINT). O ciclo é:
-
-1. task 0 escreve `mtimecmp = mtime + ms` (MMIO em U-mode) e chama `sys_ipc(WAIT_IRQ, 7)`;
-2. não há nada runnable → o kernel executa **`wfi` em M-mode** (CPU dorme de verdade; zero ticks);
-3. o CLINT levanta MTIP → `wfi` acorda → o poll `mip & mie` captura a IRQ;
-4. **antes de acordar o driver**, `ack_and_mask_irq(7)` grava `u64::MAX` em `mtimecmp`
-   (hi primeiro, depois lo — ordem segura do CLINT em RV32). Sem isso, `mtime >= mtimecmp`
-   continuaria verdadeiro e a CPU reentraria em interrupção para sempre;
-5. só então o driver é acordado com `a0 = ST_OK` e o `ecall` retorna.
-
-Se a IRQ chegar **antes** do `WAIT_IRQ` (corrida real de hardware), ela é registrada em
-`IRQ_LATCH`; o `sys_ipc(WAIT_IRQ)` consome o latch e retorna na hora. Nada de IRQ perdida.
+O kernel **não tem contador de ticks (tickless)**. O relógio é gerenciado pelo kernel
+via syscall `SLEEP(ms)`: o chamador calcula `mtime + ms × TICKS_PER_MS`, grava o prazo numa
+fila estática de 8 slots, bloqueia e o kernel arma `mtimecmp` só no menor prazo pendente. Se
+não houver nada runnable, o kernel executa **`wfi` em M-mode** (CPU dorme de verdade; zero ticks).
+Quando o prazo vence, o CLINT levanta MTIP, `wfi` acorda, o poll `mip & mie` captura a IRQ, o
+kernel desarma `mtimecmp` (`u64::MAX`, hi primeiro depois lo) e acorda todas as tarefas cujo
+prazo já venceu. Não existe `WAIT_IRQ`, nem `IRQ_LATCH`, nem driver de timer em U-mode — o CLINT
+é acessado apenas pelo kernel em M-mode.
 
 ### 2.3 Single Kernel Stack, indexada por core
 
@@ -109,19 +103,21 @@ TCB em um ciclo) e só então `la sp, _kernel_stack_top` (a `KERNEL_STACK` únic
 `.kernel_stack` = `0x8000F000..0x80010000`). Como o kernel é *stackless* (item 2.4), a pilha
 nunca cresce: todo trap recomeça do topo.
 
-### 2.4 Continuação de 1 byte (stackless)
+### 2.4 Continuação stackless
 
-O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` de 1 byte no TCB:
+O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` no TCB:
 
 ```rust
-enum Op { None, RecvReply(u8), WaitIrq(u8) }   // RecvReply(0xFF) = RECV de qualquer um
+enum Op { None, RecvReply(u8), Sleep(u8) }   // RecvReply(0xFF) = RECV de qualquer um
 ```
 
-…e voltar ao laço de despacho. Não há `sleep()`, `yield()` nem continuação de pilha.
+…e voltar ao laço de despacho. Não há `sleep()`/`yield()` bloqueantes dentro do kernel nem continuação de pilha (as syscalls `SLEEP`/`YIELD` só marcam estado e voltam ao despacho).
 
 ### 2.5 Uma única syscall (`sys_ipc`) + `mepc += 4`
 
-Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`, `WAIT_IRQ=4`.
+Sem mutex, semáforo, fila. Tudo é `sys_ipc` com flags `SEND=1`, `RECV=2`,
+`TASK_CREATE=8`, `TASK_EXIT=16`, `TASK_KILL=32`, `TASK_YIELD=64`, `CLOCK=128`,
+`SLEEP=256`, `STAT=512`.
 No trap de `ecall` de U-mode (`mcause == 8`) o kernel **soma 4 ao pc salvo antes de retornar**
 (`tcb(cur).tf.pc += 4`), senão a tarefa reexecutaria o mesmo `ecall` infinitamente.
 
@@ -148,7 +144,7 @@ juntos formam a chamada síncrona (pedido + espera de reply); `SEND` puro devolv
 
 ### 2.8 Janela zero-copy alinhada em bloco fixo (blindagem PMP/MPU)
 
-Nada de ponteiro arbitrário de pilha. O `.ipc_pool` é uma região de 4 KiB em `0x80020000`
+Nada de ponteiro arbitrário de pilha. O `.ipc_pool` é uma região de 4 KiB em `0x80030000`
 dividida em **16 blocos NAPOT de 256 B** — o alinhamento é garantido pelo linker (`ASSERT`) e
 as máscaras NAPOT são assadas em `const fn`. A tarefa escreve no bloco e passa **só o índice**
 em `a5`; o kernel valida a posse (`BLOCK_OWNER[16]`) e **move a permissão PMP** do bloco de
@@ -183,23 +179,28 @@ Sem ELF loader. O `memory.x` separa kernel e tarefas no mesmo binário, em parti
 0x80010000  .task_timer  text 4K · data 4K · stack 4K
 0x80013000  .task_uart   text 4K · data 4K · stack 4K
 0x80016000  .task_app    text 4K · data 4K · stack 4K
-0x80020000  .ipc_pool    16 blocos NAPOT de 256 B
+0x80019000  .task_test   text 4K · data 4K · stack 4K
+0x8001C000  .task_sup    text 4K · data 4K · stack 4K
+0x8001F000  .task_worker text 4K
+0x80020000  .task_stacks 16 pilhas de 4 KiB por ID
+0x80030000  .ipc_pool    16 blocos NAPOT de 256 B
 ```
 
-Cada driver recebe o MMIO físico do seu periférico direto na região PMP estática: task 0 →
-CLINT `0x02000000` (64 KiB), task 1 → UART0 `0x10000000` (4 KiB). A task 2 (app) não tem MMIO
-nenhum — não teria como tocar hardware mesmo que quisesse.
+Cada driver recebe o MMIO físico do seu periférico direto na região PMP estática: task 1 →
+UART0 `0x10000000` (4 KiB). O CLINT é acessado apenas pelo kernel em M-mode (timer via `SLEEP`).
+A task 2 (app) não tem MMIO nenhum — não teria como tocar hardware mesmo que quisesse.
 
 ---
 
 ## 3. Fronteiras rígidas de separação
 
-1. **Camada de portabilidade (`src/arch/mod.rs`)** — `trait Architecture` mínima:
-   `init_cpu()`, `context_switch_to(tcb) -> !`, `set_ipc_block_owner(id, owner)`,
-   `ack_and_mask_irq(irq)`, `wait_for_interrupt()`, `pending_irq()`, `shutdown()`.
-2. **Todo `asm!`/CSR confinado em `src/arch/riscv32.rs`** — `src/kernel/` é Rust puro
-   agnóstico de arquitetura (zero `asm!`); o único contato com hardware é via trait e via
-   `Tcb.arch` (o PMP pré-assado). Um port para Cortex-M implementa o mesmo trait com MPU.
+1. **Arquitetura (`crates/arch/src/lib.rs`)** — `trait Architecture`: `init_cpu`,
+   `context_switch_to`, `set_ipc_block_owner(tcbs, id, owner)`, `wait_for_interrupt`
+   e `pending_irq`. A `trait Platform` em `crates/platform` fornece relógio,
+   reconhecimento de IRQ e `shutdown`.
+2. **Backend RISC-V (`crates/arch-riscv`)** — contém o `asm!` de CPU. O kernel
+   não contém `asm!`, mas seleciona concretamente `Riscv32` e `QemuVirt`; um port
+   para outra arquitetura exige adaptar essa seleção.
 3. **Fault handler separado** — `handle_task_fault(task_id, cause, tval)` limpa o bit da tarefa
    no `ready_bitmap`, marca `TaskState::Faulted`, libera os blocos zero-copy dela, acorda quem
    esperava reply dela com `ST_DEAD` e volta ao escalonador. O dump (`mcause`, `mtval`) vai
@@ -216,11 +217,14 @@ coxinhaos/
 ├── memory.x              # mapa QEMU virt @0x80000000: kernel, .task_timer, .task_uart,
 │                         # .task_app, .ipc_pool (ASSERTs de link-time contra drift)
 ├── rust-toolchain.toml   # channel stable + target + llvm-tools
-├── src/
-│   ├── arch/mod.rs       # TrapFrame, ArchPmpConfig (const fn NAPOT), trait Architecture
-│   ├── arch/riscv32.rs   # _trap_vector, _arch_switch_to, PMP/mret/wfi (todo o asm + CSRs)
-│   ├── kernel/mod.rs     # TCB_TABLE[16], PRIO/READY[16]/LEVELS/CURSOR, sys_ipc, fault handler
-│   └── main.rs           # boot estático + 5 tarefas U-mode (timer/UART/app/test/supervisor) + console
+├── crates/
+│   ├── arch/             # TrapFrame, ArchPmpConfig (const fn NAPOT), trait Architecture, constantes ABI
+│   ├── arch-riscv/       # _trap_vector, _arch_switch_to, PMP/mret/wfi (todo o asm + CSRs)
+│   ├── kernel/           # TCB_TABLE[16], PRIO/READY[16]/LEVELS/CURSOR, sys_ipc, fault handler
+│   ├── platform/         # trait Platform (relógio, timer, ack de IRQ, shutdown)
+│   ├── platform-qemu/    # backend QEMU virt (CLINT, sifive_test)
+│   └── console/          # console do kernel (UART0 polled, fault, preempção)
+├── src/main.rs           # boot estático + 5 tarefas U-mode de boot + shell em runtime + `panic_handler`
 └── docs/
     ├── ARQUITETURA.md    # diagramas de tempo, mapa de memória e decisões de projeto
     └── saida_esperada.txt # saída de referência do QEMU (verificada no CI manual)
@@ -267,12 +271,12 @@ cargo build --release --no-default-features   # sem a linha PREEMPT; resto idên
 | Evento | O que prova |
 |---|---|
 | `boot ok` | kernel inicializou `mtvec`/`mie`/`mcounteren`, desarmou o `mtimecmp` (reset = 0 dispararia MTIP eterno) e `mhartid != 0` fica parqueado em `wfi` |
-| `PREEMPT task 3 ... IRQ 7 (MPP=U)` | o MTIP do driver de timer **preemptou o U-mode** pelo vetor de trap (trap assíncrono de hardware, não poll) |
+| `PREEMPT task 3 ... IRQ 7 (MPP=U)` | o MTIP do CLINT **preemptou o U-mode** pelo vetor de trap (trap assíncrono de hardware, não poll; o timer existe como tarefa 0 em U-mode, mas acessa o CLINT apenas via syscall `SLEEP` do kernel, sem acesso direto) |
 | `[app] Ola do U-mode!...` | a mensagem atravessou **bloco zero-copy 0** (256 B) e foi impressa pela task 1 em U-mode via MMIO direto na UART0 |
 | `FAULT task 2 mcause=5 (load access...) mtval=0x80000000` | a leitura de `0x80000000` casou load access fault **por PMP** (fault handler separado) |
 | `task marcada Faulted e fora do ready_bitmap` | escalonador seguiu com `ready_bitmap` sem a task 2 |
 | `[test] ... t0 preservado (ok)` | o padrão preso em `t0` sobreviveu à preempção (regressão do bug A1) |
-| `[timer->uart] watchdog...` | a IRQ do timer disparou depois do fault, o kernel desarmou o CLINT, acordou o driver 0, que viu `ST_DEAD` na task morta e mandou o watchdog pela UART — **sistema vivo** |
+| `[timer->uart] watchdog...` | a IRQ do timer disparou depois do fault, o kernel desarmou o CLINT, acordou a tarefa 0, que viu `ST_DEAD` na task morta e mandou o watchdog pela UART — **sistema vivo** |
 | `ready_bitmap=0 ... nenhuma task esperando reply ... shutdown limpo` | o kernel detectou **repouso** (todos em `RecvReply(ANY)` ou mortos) e desligou com `FINISHER_PASS`. Se houvesse task bloqueada esperando reply concreto (deadlock), imprimiria `DEADLOCK` e sairia com **exit 1** (M7) |
 
 Verificação de ausência de loops (opcional):
@@ -283,7 +287,7 @@ qemu-system-riscv32 -machine virt -nographic -bios none -d int -D /tmp/int.log \
 grep 'desc=' /tmp/int.log | sed 's/.*desc=//' | sort | uniq -c
 # 1 fault_load   (o fault intencional da task 2)
 # 1 m_timer      (async:1 — a preempção de hardware da task 3, MPP=U)
-# 20 user_ecall  (as chamadas IPC + a sonda do timer ao cliente no watchdog; ZERO interrupções em loop, ZERO illegal_instruction)
+# 213 user_ecall  (as chamadas IPC; ZERO interrupções em loop, ZERO illegal_instruction)
 ```
 
 ---
@@ -336,23 +340,21 @@ despacho.
 
 ### 6.7 O que é de propósito *não* feito (minimalismo)
 
-* Sem round-robin/quantum: prioridade estática por ID (0 vence sempre).
-* Caixa de entrada de **1 slot** por tarefa (o último `SEND` pendente sobrescreve; caixa cheia → `ST_BUSY`).
+* Sem quantum: rotação (round-robin) só entre tarefas de mesma prioridade, com o cursor avançando a cada decisão do escalonador; o nível mais alto (menor número) vence sempre.
+* Caixa de entrada de **1 slot** por tarefa (caixa cheia → `ST_BUSY` e nada é transferido).
 * Sem SMP: `TCB_TABLE` e `READY` são globais; o desenho do `_trap_vector` já isola a pilha por
   core via `_kernel_stack_top` (trocável por um array indexado por `mhartid`).
-* Preempção só por IRQ de hardware (temporizador/PLIC), armada pela própria tarefa via
-  `WAIT_IRQ`; não há tick nem quantum. Tarefas cooperam via `sys_ipc`.
-* `IRQ_LATCH` é global (um bit por IRQ, não por tarefa); o `IRQ_MASK` de capacidade limita
-  quem pode esperar cada IRQ, e no fault da task o latch é mascarado pelas capacidades vivas.
-* Sem reply-cap implícito (N5): as capacidades `SEND_MASK`/`IRQ_MASK` são estáticas e
-  simétricas por par; um servidor pode enviar mensagem não solicitada a quem tem grant.
-  Modelo mais estrito (só responder a quem está em `RecvReply`) fica como trabalho futuro.
+* Preempção só por IRQ de hardware (temporizador/PLIC), gerenciada pelo kernel em M-mode via
+  `SLEEP`; não há tick nem quantum. Tarefas cooperam via `sys_ipc`.
+* Sem reply-cap implícito (N5): as capacidades `SEND_MASK` são estáticas e simétricas por par;
+  um servidor pode enviar mensagem não solicitada a quem tem grant. Modelo mais estrito (só
+  responder a quem está em `RecvReply`) fica como trabalho futuro.
 * A linha `PREEMPT` de trace é UART polled em M-mode (feature `trace`, default para a demo);
   em produção use `--no-default-features` (N2).
 
 ### 6.8 Port para ARM Cortex-M / ESP32 / RP2350
 
-O núcleo inteiro fala com `trait Architecture`. Um port Cortex-M implementa:
+Um port Cortex-M precisaria adaptar o backend e a seleção concreta no kernel. Por exemplo:
 
 * `init_cpu`: `VTOR`, `PendSV`, `SysTick` desligado, `MPU_CTRL/MPU_RNR/MPU_RBAR/MPU_RASR`;
 * `context_switch_to`: restaura `r0-r12, lr, pc, xpsr` do `TrapFrame` e faz `bx lr` com
@@ -360,13 +362,13 @@ O núcleo inteiro fala com `trait Architecture`. Um port Cortex-M implementa:
 * `set_ipc_block_owner`: reescreve o RASR com `SRD`/região de 256 B (const-baked igual ao NAPOT);
 * `ack_and_mask_irq`: `NVIC_ICER`/`ICPR`; `wait_for_interrupt`: `wfi`/`wfe`.
 
-O `src/kernel/` não muda uma linha (a struct `ArchPmpConfig` vira `ArchMpuConfig` no
-`arch/mod.rs` do port).
+A interface e as estruturas de proteção precisariam ser adaptadas ao novo alvo.
 
 ---
 
 ## 6.9 Errata da 1ª revisão (v0.2) — os 17 achados A1–B6, todos tratados
 
+> **Medições históricas.** Números desta seção (ex.: `20 user_ecall` no N1, 22 traps) foram medidos na v0.3 e **não** valem hoje; `WAIT_IRQ`, `grant_irq` e `IRQ_MASK` citados aqui saíram na fatia 5. Valores atuais e comparação v0.3 × atual: `docs/STATUS.md`, seção *Medições: v0.3 × atual*.
 Uma revisão estática apontou 17 defeitos (4 altos, 7 médios, 6 baixos) e 7 lacunas arquiteturais.
 Todos os **defeitos** foram corrigidos na v0.2 (a 2ª rodada, N1–N7, está em §6.10); as lacunas de escopo (modelo de IPC híbrido,
 escalonador sem quantum, ausência de supervisor de reinício, portabilidade só no papel) seguem
@@ -377,13 +379,13 @@ documentadas como limitação conhecida. O que mudou, achado por achado:
 | A1 | Alta | `_arch_switch_to` restaura `t0` como qualquer outro GPR e carrega `a0` por último (`lw a0, 40(a0)`, base==destino válido). **Teste de regressão vivo**: a task 3 mantém um padrão em `t0` durante 700 ms de loop quente, é preemptada pelo MTIP no meio (trap `async:1`, `m_timer`) e só reporta `(ok)` se `t0` voltou intacto. Verificado nos dois sentidos: com o bug reintroduzido, o relatório vira `FALHA` |
 | A2 | Alta | Direct Process Switch só quando `READY & ((1<<dst)-1) == 0` — sem inversão de prioridade sobre tarefa mais prioritária pronta |
 | A3 | Alta | `shutdown(ok: bool)`: `ok=false` escreve `FINISHER_FAIL` (`(1<<16)|0x3333`) → **exit code 1**. `panic_handler`, `fatal` e boot abortado usam `false`. Verificado: exit 1 |
-| A4 | Alta | Capacidades estáticas const-assadas: `SEND_MASK[t]` (quem `t` pode endereçar) e `IRQ_MASK[t]` (qual IRQ pode esperar). Sem máscara → `ST_DENIED`. Verificado: revogar `APP→TIMER` faz a app receber `ST_DENIED` e não bloquear |
+| A4 | Alta | Capacidades estáticas const-assadas: `SEND_MASK[t]` (quem `t` pode endereçar). Sem máscara → `ST_DENIED`. Verificado: revogar `APP→TIMER` faz a app receber `ST_DENIED` e não bloquear |
 | M1 | Média | Caixa de 1 slot cheia → `ST_BUSY` (com `a3=MBOX_TAG`); a posse do bloco é checada **antes** de qualquer mutação, então nada se perde nem fica órfão |
 | M2 | Média | `set_ipc_block_owner` devolve `bool`: valida slot livre (4..7) antes de tocar em `BLOCK_OWNER`; sem slot → `ST_BAD` e posse intacta |
 | M3 | Média | `spawn` começa com `*t = TaskControlBlock::new()` — o slot é zerado; nada de `Faulted`/`regs`/`mbox` velhos |
 | M4 | Média | Eliminado o aliasing: `tcb()` é privado e devolve `*mut`; todo acesso passa por `with_tcb(i, |t| ...)`, closures que nascem e morrem em um única expressão — nunca há dois `&mut` vivos para o mesmo TCB |
 | M5 | Média | `_start` para `mhartid != 0` em `wfi`. Disciplina de `mscratch`: **0 no kernel**, `&TCB` em U-mode; o vetor testa `sp==0` (trap de M-mode não toca TCB algum e vai ao caminho fatal). `mscratch=0` também no `init_cpu` |
-| M6 | Média | Após `mtimecmp=MAX`, read-back até o registrador refletir o disarm (sem latch espúrio em HW real). No fault da task, `IRQ_LATCH &= máscara das tarefas vivas` — latch de solicitante morto não envenena o futuro |
+| M6 | Média | Após `mtimecmp=MAX`, read-back até o registrador refletir o disarm (sem latch espúrio em HW real). |
 | M7 | Média | **v0.2 era só documentação**; v0.3 separa de verdade: `is_deadlocked()` (task viva em `RecvReply(x≠ANY)`) → `quiesce(true)` + `shutdown(false)` → **exit 1**; repouso → exit 0. Testado: app bloqueado esperando reply da task 3 → "DEADLOCK ... exit != 0", QEMU exit 1 |
 | B1 | Baixa | A UART imprime até NUL com `while n < IPC_BLOCK_SIZE`: nunca lê fora dos 256 B do bloco |
 | B2 | Baixa | `arm_timer` não dá volta por overflow. v0.2 saturava em ~429 s; **v0.3 (N3)** passou a somar em 64 bits: `ms: u64`, `ticks = ms*10_000` em 64 bits, carry somado ao `hi` — 1 h dorme 1 h |
@@ -405,6 +407,7 @@ arquitetura via parâmetro); plataforma exige ≥8 entradas PMP, U-mode, timebas
 
 ## 6.10 Segunda rodada de revisão (v0.3) — achados N1–N7
 
+> **Medições históricas.** Números desta seção (ex.: `20 user_ecall` no N1, 22 traps) foram medidos na v0.3 e **não** valem hoje; `WAIT_IRQ`, `grant_irq` e `IRQ_MASK` citados aqui saíram na fatia 5. Valores atuais e comparação v0.3 × atual: `docs/STATUS.md`, seção *Medições: v0.3 × atual*.
 A revisão do código v0.2 apontou 17 achados da primeira rodada como corretos e trouxe
 **7 novos** (N1–N7). O que foi feito em cada um:
 
@@ -433,22 +436,27 @@ texto `FALHA` no stdout (quem decide é o diff contra `saida_esperada.txt`).
 
 ---
 
-## 7. Roteiro de teste manual (o que foi verificado neste repositório)
+## 7. Roteiro de teste manual
+
+Os itens abaixo reúnem verificações de versões anteriores e da demo atual; os
+marcados como v0.3 são históricos. O CI do commit testado é a fonte para os
+resultados atuais. O teste `wait_irq(39)` deixou de se aplicar após a remoção
+da syscall.
 
 | # | Verificação | Resultado |
 |---|---|---|
 | 1 | `cargo build --release` limpo, sem warnings | ✅ |
 | 2 | `qemu-system-riscv32 ... -kernel ...` sai com código 0 (~1,2 s) | ✅ |
 | 3 | Saída idêntica a `docs/saida_esperada.txt` (2 execuções, determinístico) | ✅ |
-| 4 | `-d int`: 20 `user_ecall` + 1 `fault_load` + **1 `m_timer` async (a preempção)**; zero `illegal_instruction`, zero IRQ em loop | ✅ |
+| 4 | `-d int`: 213 `user_ecall` + 1 `fault_load` + **1 `m_timer` async (a preempção)**; zero `illegal_instruction`, zero IRQ em loop | ✅ |
 | 5 | Blocos `.task_*` nos endereços exatos (ELF: `.task_timer.text@0x80010000`, `.task_uart.text@0x80013000`, `.task_app.text@0x80016000`, `.task_test.text@0x80019000`) | ✅ |
-| 6 | `ASSERT`s do linker: partições ≤ 4 KiB, `ipc_pool` = 4 KiB em `0x80020000`, `ADDR(.task_*.text)` fixo | ✅ |
+| 6 | `ASSERT`s do linker: partições ≤ 4 KiB, `ipc_pool` = 4 KiB em `0x80030000`, `ADDR(.task_*.text)` fixo | ✅ |
 | 7 | `const fn napot` quebra o build para região torta (validado com região de 3000 B) | ✅ |
 | 8 | **Regressão A1**: com `t0` fora do `.irp` de restauração, a task 3 reporta `FALHA`; restaurado, `(ok)` | ✅ |
 | 9 | **A3**: `shutdown(false)` → QEMU sai com código 1 (CI detecta pânico) | ✅ |
 | 10 | **A4**: revogar `APP→TIMER` → app recebe `ST_DENIED` (não bloqueia, não há fallback) | ✅ |
 | 11 | **M7 (v0.3)**: cenário de deadlock → linha `DEADLOCK ...` + QEMU exit 1; demo normal exit 0 | ✅ |
-| 12 | **N4/N7 (v0.3)**: `wait_irq(39)` → `ST_BAD`; `flags==0` → `ST_BAD` | ✅ |
+| 12 | **N7 (v0.3)**: `flags==0` → `ST_BAD` (a N4, `wait_irq(39)`, saiu com a `WAIT_IRQ` na fatia 5) | ✅ |
 | 13 | **N2 (v0.3)**: `--no-default-features` sem `trace` → build limpo, exit 0, saída sem `PREEMPT` | ✅ |
 | 14 | **N1 (v0.3)**: watchdog só imprime quando a sonda devolve `ST_DEAD` (task 2 faulted), não por `kind` | ✅ |
 

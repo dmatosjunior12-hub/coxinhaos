@@ -29,18 +29,12 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-mod arch;
-mod kernel;
-mod platform;
-
-use arch::riscv32::Riscv32;
-use arch::{Architecture, ArchPmpConfig, PMP_R, PMP_W, PMP_X};
-use kernel::{
-    FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD,
-    IPC_BLOCK_SIZE, MAX_TASKS, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK,
-};
-use platform::qemu_virt::UART0;
-use platform::{CurrentPlatform, Platform};
+use coxinhaos_arch::{ArchPmpConfig, Architecture, PMP_R, PMP_W, PMP_X, FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCK_SIZE, IPC_POOL, NO_BLOCK, ST_BUSY, ST_DEAD, ST_OK};
+use coxinhaos_arch_riscv::Riscv32;
+use coxinhaos_kernel::{self as kernel};
+use coxinhaos_console as console;
+use coxinhaos_platform::Platform;
+use coxinhaos_platform_qemu::{CurrentPlatform, UART0};
 
 // ---------------------------------------------------------------------------
 // Fonte única das constantes do alvo (memory.x espelha os ASSERTs abaixo)
@@ -64,7 +58,6 @@ pub const TASK_SUP_DATA: usize = 0x8001_D000;
 pub const TASK_SUP_STACK: usize = 0x8001_E000;
 pub const TASK_WORKER_TEXT: usize = 0x8001_F000;
 pub const STACK_POOL: usize = 0x8002_0000;
-pub const IPC_POOL: usize = 0x8003_0000;
 pub const PAGE: usize = 0x1000;
 
 pub const TIMER: usize = 0;
@@ -129,97 +122,6 @@ fn worker_image(id: usize) -> (usize, usize, ArchPmpConfig) {
         .region(0, TASK_WORKER_TEXT, PAGE, PMP_R | PMP_X)
         .region(1, stack, PAGE, PMP_R | PMP_W);
     (task_worker as *const () as usize, stack + PAGE, pmp)
-}
-
-// ---------------------------------------------------------------------------
-// Console do kernel (M-mode): UART0 polled. Reporta fault, preempção, fim.
-// ---------------------------------------------------------------------------
-
-pub mod console {
-    use core::ptr::{read_volatile, write_volatile};
-    use super::UART0;
-
-    fn putc(c: u8) {
-        unsafe {
-            while read_volatile((UART0 + 5) as *const u8) & 0x20 == 0 {}
-            write_volatile(UART0 as *mut u8, c);
-        }
-    }
-    pub fn puts(s: &[u8]) {
-        for &b in s {
-            putc(b);
-        }
-    }
-    pub fn dec(v: usize) {
-        if v >= 10 {
-            dec(v / 10);
-        }
-        putc(b'0' + (v % 10) as u8);
-    }
-    pub fn hex(v: usize) {
-        puts(b"0x");
-        for i in (0..8).rev() {
-            let d = (v >> (i * 4)) & 0xF;
-            putc(if d < 10 { b'0' + d as u8 } else { b'a' + (d - 10) as u8 });
-        }
-    }
-    pub fn boot() {
-        puts(b"[coxinhaos] boot ok | kernel M-mode @0x80000000 + 5 tasks U-mode (+ shell) | 1 syscall (sys_ipc) | PMP NAPOT + capabilities | tickless\n");
-        puts(b"[coxinhaos] PMP: cada task ve so a propria particao + MMIO do driver; .ipc_pool = 16 blocos NAPOT de 256 B\n");
-    }
-    #[cfg(feature = "trace")]
-    pub fn report_preempt(cur: usize, irq: u8) {
-        puts(b"[coxinhaos] PREEMPT task ");
-        dec(cur);
-        puts(b" interrompida em U-mode pela IRQ ");
-        dec(irq as usize);
-        puts(b" (trap de hardware, MPP=U)\n");
-    }
-    /// Motivo legível do fault (o relatório anterior dizia "leitura" sempre).
-    fn fault_kind(cause: usize) {
-        match cause {
-            0 => puts(b"misaligned fetch"),
-            1 => puts(b"fetch access (PMP negou execucao)"),
-            2 => puts(b"illegal instruction"),
-            4 => puts(b"misaligned load"),
-            5 => puts(b"load access (PMP negou leitura)"),
-            6 => puts(b"misaligned store"),
-            7 => puts(b"store access (PMP negou escrita)"),
-            _ => puts(b"excecao"),
-        }
-    }
-    pub fn report_fault(id: usize, cause: usize, tval: usize) {
-        puts(b"\n[coxinhaos] FAULT task ");
-        dec(id);
-        puts(b" mcause=");
-        dec(cause);
-        puts(b" (");
-        fault_kind(cause);
-        puts(b") mtval=");
-        hex(tval);
-        puts(b"\n[coxinhaos] -> task marcada Faulted e fora do ready_bitmap\n");
-        puts(b"[coxinhaos] -> kernel, timer, uart e test SEGUEM VIVOS (isolamento por hardware)\n");
-    }
-    pub fn quiesce(deadlock: bool) {
-        if deadlock {
-            puts(b"\n[coxinhaos] DEADLOCK: nenhuma task pronta, nenhuma IRQ pendente, ninguem dormindo, mas ha task bloqueada esperando reply -> shutdown com exit != 0\n");
-        } else {
-            puts(b"\n[coxinhaos] ready_bitmap=0, nenhuma IRQ pendente, nenhum prazo pendente, nenhuma task esperando reply: sistema em repouso -> shutdown limpo\n");
-        }
-    }
-    pub fn fatal(cause: usize, tval: usize) {
-        puts(b"\n[coxinhaos] PANIC: trap nao tratado em M-mode mcause=");
-        dec(cause);
-        puts(b" mtval=");
-        hex(tval);
-        puts(b" -> FINISHER_FAIL (exit != 0)\n");
-    }
-}
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    console::fatal(0xDEAD, 0);
-    CurrentPlatform::shutdown(false) // exit != 0: CI enxerga o panico
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +296,12 @@ unsafe fn put_state(blk: usize, at: usize, st: usize) -> usize {
     let w: u32 = if st == 2 { 0x4C42 } else if st == 3 { 0x4146 } else { 0x4452 };
     let at = put_ch(blk, at, w as u8);
     put_ch(blk, at, (w >> 8) as u8)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    console::fatal(0xDEAD, 0);
+    CurrentPlatform::shutdown(false) // exit != 0: CI enxerga o panico
 }
 
 // ---------------------------------------------------------------------------
@@ -622,7 +530,7 @@ pub extern "C" fn task_sup() -> ! {
         }
         // (6b) KILL em 5..15: nenhum girador sobrevive e as 11 criacoes seguintes
         // acham slot, sem depender de quem ja saiu por EXIT.
-        for i in 5..MAX_TASKS {
+        for i in 5..kernel::MAX_TASKS {
             sys_call((FLAG_TASK_KILL << 8) | i, 0, 0, 0, 0, 0);
         }
         // (7) enche a tabela: 11 vivas esperando reply e a proxima criacao -> ST_BUSY.
@@ -638,7 +546,7 @@ pub extern "C" fn task_sup() -> ! {
         }
         ok &= (sys_call(FLAG_TASK_CREATE << 8, JOB_REPORT, PRIO_WORKER, 0, 0, 0).0 & 0xFF) == ST_BUSY;
         // mata todos 5..15 para liberar slots (estao Blocked esperando reply)
-        for i in 5..MAX_TASKS {
+        for i in 5..kernel::MAX_TASKS {
             sys_call((FLAG_TASK_KILL << 8) | i, 0, 0, 0, 0, 0);
         }
         // (8) Estagio 4: CLOCK monotono + SLEEP fora de ordem (30,10,20 -> acorda 10,20,30)
@@ -692,7 +600,7 @@ pub extern "C" fn task_sup() -> ! {
         }
         sys_call(((FLAG_SEND | FLAG_RECV) << 8) | UART, 1, 0, 0, 0, 3);
         // libera quem ficou esperando reply (5..15) e o kernel chega ao repouso.
-        for i in 5..MAX_TASKS {
+        for i in 5..kernel::MAX_TASKS {
             sys_call((FLAG_SEND << 8) | i, 0, 0, 0, 0, NO_BLOCK as usize);
         }
         put_block(3, if ok { SUP_OK.as_ptr() } else { SUP_FAIL.as_ptr() });
@@ -730,7 +638,7 @@ pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
                 sys_call((FLAG_RECV << 8) | 0xFF, 0, 0, 0, 0, NO_BLOCK as usize);
             let mut at = put_str(blk, 0, &SH_PS);
             let (mut live, mut faulted) = (0usize, 0usize);
-            for i in 0..MAX_TASKS {
+            for i in 0..kernel::MAX_TASKS {
                 let (_, r, _, _, _, _) =
                     sys_call((FLAG_STAT << 8) | i, 0, 0, 0, 0, NO_BLOCK as usize);
                 let (st, pr) = (r & 0xFF, r >> 8);
@@ -754,7 +662,7 @@ pub extern "C" fn task_worker(id: usize, job: usize) -> ! {
             at = put_str(blk, at, &SH_FAULTED);
             write_volatile((IPC_POOL + blk * IPC_BLOCK_SIZE + at) as *mut u8, 0);
             // a3 = 0 quando os totais do kernel batem com a varredura slot a slot
-            let bad = if tlive == live && live + faulted + tfree == MAX_TASKS { 0 } else { 1 };
+            let bad = if tlive == live && live + faulted + tfree == kernel::MAX_TASKS { 0 } else { 1 };
             sys_call((FLAG_SEND << 8) | SUP, tlive, blocks, bad, 0, blk);
             sys_call(FLAG_TASK_EXIT << 8, 0, 0, 0, 0, NO_BLOCK as usize);
             loop {}

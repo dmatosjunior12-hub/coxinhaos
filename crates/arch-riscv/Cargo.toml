@@ -1,0 +1,9 @@
+[package]
+name = "coxinhaos-arch-riscv"
+version = "0.3.0"
+edition = "2021"
+description = "CoxinhaOS: backend RISC-V 32 (todo o asm! e CSRs, M-mode + U-mode, PMP NAPOT)"
+license = "MIT"
+
+[dependencies]
+coxinhaos-arch = { path = "../arch" }

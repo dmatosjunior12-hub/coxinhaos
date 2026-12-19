@@ -1,3 +1,14 @@
+[workspace]
+members = [
+    ".",
+    "crates/arch",
+    "crates/arch-riscv",
+    "crates/platform",
+    "crates/platform-qemu",
+    "crates/kernel",
+    "crates/console",
+]
+
 [package]
 name = "coxinhaos"
 version = "0.3.0"
@@ -6,14 +17,19 @@ description = "CoxinhaOS: microkernel RTOS extremo em Rust no_std (RV32 M-mode +
 license = "MIT"
 
 [dependencies]
-# zero dependencias: so core::arch::{asm, global_asm}
+coxinhaos-arch = { path = "crates/arch" }
+coxinhaos-arch-riscv = { path = "crates/arch-riscv" }
+coxinhaos-platform = { path = "crates/platform" }
+coxinhaos-platform-qemu = { path = "crates/platform-qemu" }
+coxinhaos-kernel = { path = "crates/kernel", default-features = false }
+coxinhaos-console = { path = "crates/console", default-features = false }
 
 [features]
 # "trace": imprime a linha PREEMPT via UART polled em CADA trap de IRQ em
 # M-mode (~ms em hardware real; N2). Ligada por padrao para a demo reproduzir
 # saida_esperada.txt; producao: cargo build --release --no-default-features.
 default = ["trace"]
-trace = []
+trace = ["coxinhaos-kernel/trace"]
 
 [profile.release]
 opt-level = "z"

@@ -19,26 +19,16 @@
 //!   um slot por chamada (`a1 = estado | prio << 8`; slot `0xFF` devolve os
 //!   totais em `a1`/`a2`/`a3`). Nada de array em U-mode.
 
-use crate::arch::riscv32::Riscv32;
-use crate::arch::{Architecture, ArchPmpConfig, TrapFrame, A0, A1, A2, A3, A4, A5, SP};
-use crate::platform::{CurrentPlatform, Platform};
+#![no_std]
+
+use coxinhaos_arch::{ArchPmpConfig, Architecture, A0, A1, A2, A3, A4, A5, SP, TaskControlBlock, Op, State, FLAG_CLOCK, FLAG_SLEEP, FLAG_STAT, FLAG_RECV, FLAG_SEND, FLAG_TASK_CREATE, FLAG_TASK_EXIT, FLAG_TASK_KILL, FLAG_TASK_YIELD, IPC_BLOCKS, MBOX_TAG, NO_BLOCK, NO_OWNER, ST_BAD, ST_BUSY, ST_DEAD, ST_DENIED, ST_OK};
+use coxinhaos_arch_riscv::Riscv32;
+use coxinhaos_platform::Platform;
+use coxinhaos_platform_qemu::CurrentPlatform;
+
+use coxinhaos_console as console;
 
 pub const MAX_TASKS: usize = 16;
-pub const IPC_BLOCKS: usize = 16;
-pub const IPC_BLOCK_SIZE: usize = 256;
-pub const NO_BLOCK: u8 = 0xFF;
-pub const NO_OWNER: u8 = 0xFF;
-pub const ANY: u8 = 0xFF;
-
-pub const FLAG_SEND: usize = 1;
-pub const FLAG_RECV: usize = 2;
-pub const FLAG_TASK_CREATE: usize = 8;
-pub const FLAG_TASK_EXIT: usize = 16;
-pub const FLAG_TASK_KILL: usize = 32;
-pub const FLAG_TASK_YIELD: usize = 64;
-pub const FLAG_CLOCK: usize = 128;
-pub const FLAG_SLEEP: usize = 256;
-pub const FLAG_STAT: usize = 512;
 
 /// Slots da fila de prazos (tarefas dormindo ao mesmo tempo).
 pub const SLEEP_MAX: usize = 8;
@@ -46,51 +36,6 @@ pub const SLEEP_MAX: usize = 8;
 /// Imagem de uma tarefa criada em runtime: (pc, sp, PMP). Fornecida pelo BSP
 /// em `set_task_image` — o núcleo não conhece endereço de código de tarefa.
 pub type TaskImage = fn(usize) -> (usize, usize, ArchPmpConfig);
-
-pub const ST_OK: usize = 0;
-pub const ST_DEAD: usize = 1;
-pub const ST_BAD: usize = 2;
-pub const ST_BUSY: usize = 3;
-pub const ST_DENIED: usize = 4;
-pub const MBOX_TAG: usize = 0x4D42; // a3 padrao no ack de mailbox cheia
-
-/// Continuação de 1 byte: o que a tarefa está esperando.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Op { None, RecvReply(u8), Sleep(u8) }
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum State { Free, Ready, Blocked, Faulted, Dead }
-
-/// TCB. Layout `#[repr(C)]` casado com o asm: `tf` em 0 (mscratch aponta
-/// para cá em U-mode) e `arch` em 132 (`pmpaddr0..7` em 132..164,
-/// `pmpcfg0/1` em 164/168).
-#[repr(C)]
-pub struct TaskControlBlock {
-    pub tf: TrapFrame,
-    pub arch: ArchPmpConfig,
-    pub op: Op,
-    pub state: State,
-    mbox_valid: bool,
-    mbox_from: u8,
-    mbox_block: u8,
-    mbox: [usize; 4],
-}
-
-impl TaskControlBlock {
-    pub const fn new() -> Self {
-        Self { tf: TrapFrame::NEW, arch: ArchPmpConfig::EMPTY, op: Op::None,
-               state: State::Free, mbox_valid: false, mbox_from: 0, mbox_block: 0, mbox: [0; 4] }
-    }
-}
-
-// Layout do TCB e contrato com o asm: se alguem reordenar campos, o BUILD
-// quebra aqui em vez do silicio.
-const _: () = {
-    assert!(core::mem::offset_of!(TaskControlBlock, tf) == 0);
-    assert!(core::mem::offset_of!(TaskControlBlock, arch) == 132);
-    assert!(core::mem::offset_of!(TrapFrame, pc) == 128);
-    assert!(core::mem::size_of::<ArchPmpConfig>() == 40);
-};
 
 static mut TCB_TABLE: [TaskControlBlock; MAX_TASKS] = [const { TaskControlBlock::new() }; MAX_TASKS];
 /// Prioridade efetiva por tarefa (0 = maior). No boot, prio = id.
@@ -118,10 +63,20 @@ fn tcb(i: usize) -> *mut TaskControlBlock {
     unsafe { core::ptr::addr_of_mut!(TCB_TABLE).cast::<TaskControlBlock>().add(i) }
 }
 
+/// Tabela de TCBs como slice mutável (via raw pointer para evitar
+/// `&mut` direto a `static mut`, que o rustc 2024 rejeita).
+/// SEGURANÇA: só pode haver uma chamada ativa por vez (kernel single-threaded,
+/// sem reentrância em `set_ipc_block_owner`).
+#[inline(always)]
+unsafe fn tcb_table() -> &'static mut [TaskControlBlock] {
+    core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(TCB_TABLE) as *mut TaskControlBlock, MAX_TASKS)
+}
+
 /// Único acesso aos TCBs. O `&mut` nasce e morre dentro da closure, então
 /// nunca existem dois `&mut` vivos para o mesmo TCB (anti-aliasing).
+/// Privada ao crate: não expõe um `&mut` mutável sobre TCB para outros crates.
 #[inline(always)]
-pub fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
+fn with_tcb<R>(i: usize, f: impl FnOnce(&mut TaskControlBlock) -> R) -> R {
     unsafe { f(&mut *tcb(i)) }
 }
 
@@ -223,7 +178,7 @@ pub fn spawn(id: usize, pc: usize, sp: usize, arch: ArchPmpConfig) {
 /// Dá a posse inicial de um bloco zero-copy a uma tarefa (PMP + tabela).
 /// `false` = a tarefa não tem slot de PMP livre (boot deve abortar).
 pub fn grant_block(block: usize, owner: usize) -> bool {
-    if !Riscv32::set_ipc_block_owner(block, Some(owner)) {
+    if !Riscv32::set_ipc_block_owner(unsafe { tcb_table() }, block, Some(owner)) {
         return false;
     }
     unsafe { BLOCK_OWNER[block] = owner as u8 };
@@ -261,7 +216,7 @@ pub fn schedule() -> ! {
             continue;
         }
         let deadlock = is_deadlocked();
-        crate::console::quiesce(deadlock);
+        console::quiesce(deadlock);
         CurrentPlatform::shutdown(!deadlock); // M7: deadlock sai != 0; repouso sai 0
     }
 }
@@ -272,7 +227,7 @@ pub fn schedule() -> ! {
 /// espera = repouso normal (fim da demo).
 fn is_deadlocked() -> bool {
     (0..MAX_TASKS).any(|i| with_tcb(i, |t| {
-        t.state == State::Blocked && matches!(t.op, Op::RecvReply(x) if x != ANY)
+        t.state == State::Blocked && matches!(t.op, Op::RecvReply(x) if x != NO_OWNER)
     }))
 }
 
@@ -297,14 +252,14 @@ fn handle_irq(irq: u8) {
 #[no_mangle]
 pub extern "C" fn coxinha_trap(cause: usize, tval: usize, mpp: usize) -> ! {
     if mpp == 3 {
-        crate::console::fatal(cause, tval); // trap em M-mode = bug do kernel
+        console::fatal(cause, tval); // trap em M-mode = bug do kernel
         CurrentPlatform::shutdown(false); // exit != 0: CI enxerga o panico
     }
     let cur = unsafe { CUR as usize };
     if cause & (1 << 31) != 0 {
         let irq = (cause & 0x7FFF_FFFF) as u8;
         #[cfg(feature = "trace")]
-        crate::console::report_preempt(cur, irq); // N2: UART polled em M-mode custa ~ms; so com "trace"
+        console::report_preempt(cur, irq); // N2: UART polled em M-mode custa ~ms; so com "trace"
         handle_irq(irq);
     } else if cause == 8 {
         with_tcb(cur, |t| t.tf.pc += 4); // REGRA CRITICA: mepc += 4 (ecall)
@@ -320,7 +275,7 @@ pub extern "C" fn coxinha_trap(cause: usize, tval: usize, mpp: usize) -> ! {
 /// esperava reply dela com ST_DEAD e devolve o controle ao escalonador.
 pub fn handle_task_fault(id: usize, cause: usize, tval: usize) {
     reap(id, true);
-    crate::console::report_fault(id, cause, tval);
+    console::report_fault(id, cause, tval);
 }
 
 /// Tira a tarefa de cena (fault, EXIT ou KILL): fora do READY, libera os
@@ -340,7 +295,7 @@ fn reap(id: usize, faulted: bool) {
     for b in 0..IPC_BLOCKS {
         if unsafe { BLOCK_OWNER[b] } == id as u8 {
             unsafe { BLOCK_OWNER[b] = NO_OWNER };
-            Riscv32::set_ipc_block_owner(b, None);
+            Riscv32::set_ipc_block_owner(unsafe { tcb_table() }, b, None);
         }
     }
 }
@@ -424,7 +379,7 @@ fn sys_ipc(cur: usize) {
             set_a0(cur, ST_DEAD);
             return;
         }
-        let waiting = dstate == State::Blocked && (dop == Op::RecvReply(ANY) || dop == Op::RecvReply(cur as u8));
+        let waiting = dstate == State::Blocked && (dop == Op::RecvReply(NO_OWNER) || dop == Op::RecvReply(cur as u8));
         if !waiting && dfull {
             with_tcb(cur, |t| t.tf.regs[A3] = MBOX_TAG); // a3=MBOX_TAG: caixa cheia
             set_a0(cur, ST_BUSY); // nada se perde, nada muda (posse intacta)
@@ -436,7 +391,7 @@ fn sys_ipc(cur: usize) {
                 set_a0(cur, ST_BAD);
                 return;
             }
-            if !Riscv32::set_ipc_block_owner(blk as usize, Some(target)) {
+            if !Riscv32::set_ipc_block_owner(unsafe { tcb_table() }, blk as usize, Some(target)) {
                 set_a0(cur, ST_BAD); // destino sem slot de PMP livre: posse intacta
                 return;
             }
@@ -466,7 +421,7 @@ fn sys_ipc(cur: usize) {
             with_tcb(cur, |t| put_payload(t, from, m, b));
             return;
         }
-        block(cur, Op::RecvReply(ANY));
+        block(cur, Op::RecvReply(NO_OWNER));
     }
 }
 

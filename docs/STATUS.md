@@ -22,6 +22,22 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
 | Arquitetura alvo | QEMU `virt` RV32 (`riscv32imac-unknown-none-elf`) |
 | Licença | MIT |
 
+## Medições: v0.3 × atual
+
+A tabela "Baseline v0.3" acima é histórica e foi preservada como registrada (inclui os 629 SLOC). Esta seção só acrescenta uma comparação com origem e método explícitos.
+
+| Medida | v0.3 (zip v1.3) | Atual | Origem e método |
+|---|---|---|---|
+| Núcleo (SLOC efetivas) | 503 (kernel+arch) | 673 (5 crates do gate) | 503 histórico pelo método registrado (zip v1.3); 673 medido com `cloc`, conforme resultado relatado |
+| Tarefas de boot / `MAX_TASKS` | 4 / 8 | 5 / 16 | leitura do código (`crates/kernel`) |
+| Flags de `sys_ipc` | SEND, RECV, WAIT_IRQ | SEND, RECV, CREATE, EXIT, KILL, YIELD, CLOCK, SLEEP, STAT | `crates/arch/src/lib.rs` |
+| `user_ecall` / traps no `-d int` | 20 / 22 | 213 / 215 | v0.3: docs do zip; atual: STATUS (fatia 5) e ARQUITETURA, não reproduzido aqui |
+| `.ipc_pool` | `0x80020000` | `0x80030000` | `memory.x` (zip v1.3 e PR #14) |
+| ELF release | ~47 KiB (doc v0.3) | 68.172 B | docs do PR #14; o CI só impõe o teto de 72 KiB |
+
+Os valores da coluna v0.3 vêm do zip v1.3 enviado pelo autor do projeto; não foram revalidados pelo CI.
+
+
 ## Estágio 1 — em andamento (fatia 2: escalonador)
 
 * **Prioridade configurável**: `PRIO[id]` (0 = maior). No boot `prio = id`; `CREATE` lê a
@@ -84,6 +100,7 @@ Estado atual do núcleo, fato de referência para o roteiro (docs/ROADMAP.md).
   mostra totais; `[stage5] ps/free ok` confirma o shell rodou em U-mode e totais bateram com a
   varredura slot a slot; `user_ecall=213`, `fault_load=1`, `m_timer=1`, `illegal=0`, exit 0.
   SLOC 671 / 700; ELF 68.136 B / 72 KiB; saída idêntica em duas execuções.
+* **Limitações conhecidas**: sem entrega de IRQ de dispositivo a drivers U-mode (mecanismo ainda não decidido; não consta no ROADMAP); `STAT` sem máscara de capacidade (qualquer tarefa lê todos os slots).
 
 ## Como rodar
 
@@ -137,11 +154,11 @@ cargo build --release --no-default-features
 1. **Build sem warnings**: `cargo build --release` e `cargo build --release --no-default-features` limpos (zero warnings).
 2. **QEMU determinístico vs referência**: saida idêntica a `docs/saida_esperada.txt` em duas execucoes consecutivas.
 3. **`-d int` estavel**: `qemu-system-riscv32 ... -d int` produz 213 `user_ecall` (o CI aceita a faixa 60..250, porque o numero muda a cada fatia da demo) + exatamente 1 `fault_load` + 1 `m_timer` async — o unico prazo que vence com U-mode rodando, o de 400 ms; os demais sao poll de `mip & mie` com `MIE=0` no M-mode e nao geram trap; zero `illegal_instruction`; zero IRQ em loop.
-4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (arch/riscv32.rs) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`; e, agora sem `WAIT_IRQ` no kernel, a mutação opcional é no `STAT`: trocar `live_tasks()` por `MAX_TASKS - free_slots()` faz a checagem de consistência falhar e imprime `[stage5] FALHA`.
+4. **Teste de mutacao**: reintroduzir o bug `t0` fora da restauração (`crates/arch-riscv/src/lib.rs`) deve fazer a task 3 reportar `FALHA`; restaurado, `(ok)`. Também: `flags == 0` → `ST_BAD`; revogar `APP→TIMER` → `ST_DENIED`; e, agora sem `WAIT_IRQ` no kernel, a mutação opcional é no `STAT`: trocar `live_tasks()` por `MAX_TASKS - free_slots()` faz a checagem de consistência falhar e imprime `[stage5] FALHA`.
 
 ## Métricas e limites (não misturar)
 
-- **SLOC Rust:** medido por `cloc` em `src/kernel`, `src/arch` e `src/platform`; comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **700 SLOC** (Estágio 1; medido 671); o ROADMAP prevê 950 até o Estágio 2 e 1150 no Estágio 3. O valor histórico de 503 no baseline v0.3 foi contado antes da separação de plataforma e não foi recalculado com a mesma ferramenta.
+- **SLOC Rust:** medido por `cloc` nas crates `kernel`, `arch`, `arch-riscv`, `platform` e `platform-qemu` (lista em `scripts/check-kernel-budget.sh`); comentários e linhas em branco não contam. O BSP/demo em `src/main.rs` fica fora. Limite atual: **700 SLOC** (Estágio 1; medido 673 após a F2, 671 na fatia 5); o ROADMAP prevê 950 até o Estágio 2 e 1150 no Estágio 3. Os 503 históricos abrangiam kernel+arch; os 673 abrangem cinco crates. Os escopos não são diretamente comparáveis.
 - **ELF release:** tamanho do **arquivo ELF** em bytes (não é orçamento de flash), medido com `stat`; limite atual do Estágio 1: **72 KiB**. O teto de 64 KiB era do Estágio 0 (4 tarefas); o Estágio 1 mediu 66.756 bytes no build com `trace` (fatia 2), 67.508 na fatia 3 e 68.136 na fatia 5, então o teto subiu junto com esta justificativa. Os 950 KiB (Est. 2) e 1150 KiB (Est. 3) do parecer são tetos de estágio, ainda não aplicados.
 - **RAM/link:** os limites de regiões continuam sendo os `ASSERT`s de `memory.x` (janela M-mode e páginas de tarefa); eles não são substituídos pelos limites de SLOC ou ELF.
 

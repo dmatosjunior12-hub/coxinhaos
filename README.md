@@ -44,7 +44,7 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
  M-mode  ┌──────▼───────────────▼────────────────▼────────────────▼───────┐
          │  coxinha_trap → sys_ipc / handle_irq / fault handler          │
          │  LEVELS/READY[16] ── pick(): nível + cursor (RR, sem quantum) │
-         │  TCB_TABLE[16] (TrapFrame + PMP const-baked + Op 1 B)         │
+         │  TCB_TABLE[16] (TrapFrame + PMP const-baked + Op)             │
          │  .ipc_pool: 16 blocos NAPOT de 256 B (posse móvel)            │
          └───────────────────────────────────────────────────────────────┘
 ```
@@ -52,17 +52,19 @@ pelo MTIP do driver de timer (`PREEMPT ... MPP=U`) e só reporta `(ok)` se o con
 | Arquivo | Papel | Linhas totais (wc -l) |
 |---|---|---:|
 | `crates/arch/src/lib.rs` | Fronteira de portabilidade: `TrapFrame`, `ArchPmpConfig` (NAPOT em `const fn`), `trait Architecture`, constantes ABI | 192 |
-| `crates/arch-riscv/src/lib.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, shutdown, `set_ipc_block_owner` | 155 |
+| `crates/arch-riscv/src/lib.rs` | **Todo** o `asm!` e CSRs: `_trap_vector`, `_arch_switch_to`, PMP, `mret`, `wfi`, `set_ipc_block_owner` | 155 |
 | `crates/kernel/src/lib.rs` | Núcleo agnóstico: escalonador, `sys_ipc`, capacidades, fault handler, IRQ, bloco zero-copy, `tcb_table()` | 486 |
+| `crates/platform/src/lib.rs` | `trait Platform`: relógio, timer, ack de IRQ, shutdown | 29 |
+| `crates/platform-qemu/src/lib.rs` | Backend QEMU `virt` (CLINT, `sifive_test`) | 96 |
 | `crates/console/src/lib.rs` | Console do kernel (M-mode): UART0 polled, fault, preempção, fim (fora do orçamento do núcleo) | 83 |
-| `src/main.rs` | Boot estático + 5 tarefas U-mode (timer/uart/app/test/supervisor) + `panic_handler` | 691 |
+| `src/main.rs` | Boot estático + 5 tarefas U-mode de boot (timer/uart/app/test/supervisor) + tarefas de runtime (shell `ps`/`free`) + `panic_handler` | 691 |
 
 **SLOC do núcleo (cloc): 673**, abrangendo `crates/kernel`, `crates/arch-riscv`, `crates/platform-qemu`, `crates/platform` e `crates/arch`. Exclui comentários, linhas em branco e `crates/console` (fora do orçamento do núcleo).
 
 ### Contagem
 
 `crates/arch/src/lib.rs` 192 · `crates/arch-riscv/src/lib.rs` 155 · `crates/kernel/src/lib.rs` 486 → 833 linhas totais nestes três ficheiros. O SLOC de 673 (cloc) soma as cinco crates do escopo do kernel, não apenas estas três.
-O crescimento (+189 vs v0.2: 673 − 484) é o preço da errata de revisão: capacidades estáticas (A4), anti-aliasing em `with_tcb` (M4), checagem de slot de bloco (M2), mailbox `ST_BUSY` (M1), `spawn` que zera o TCB (M3), disciplina `mscratch=0`/park de hart (M5), read-back de IRQ (M6), `shutdown(ok)` (A3), direct-switch sem inversão de prioridade (A2), mais a mudança de layout de ficheiros para workspace. Nada foi cortado em troca. O `src/main.rs` (691 totais) é BSP + demo e fica fora da contagem do núcleo.
+O salto sobre a v0.2 (484, só kernel+arch) vem do Estágio 1 (tarefas de runtime, `SLEEP`/`CLOCK`/`STAT`, prioridades) e da camada `platform`, além da errata. Evolução por fatia: `docs/STATUS.md`. O `src/main.rs` (691 totais) é BSP + demo e fica fora da contagem do núcleo.
 
 ---
 
@@ -101,15 +103,15 @@ TCB em um ciclo) e só então `la sp, _kernel_stack_top` (a `KERNEL_STACK` únic
 `.kernel_stack` = `0x8000F000..0x80010000`). Como o kernel é *stackless* (item 2.4), a pilha
 nunca cresce: todo trap recomeça do topo.
 
-### 2.4 Continuação de 1 byte (stackless)
+### 2.4 Continuação stackless
 
-O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` de 1 byte no TCB:
+O kernel nunca suspende função no meio. Bloquear = gravar um `enum Op` no TCB:
 
 ```rust
 enum Op { None, RecvReply(u8), Sleep(u8) }   // RecvReply(0xFF) = RECV de qualquer um
 ```
 
-…e voltar ao laço de despacho. Não há `sleep()`, `yield()` nem continuação de pilha.
+…e voltar ao laço de despacho. Não há `sleep()`/`yield()` bloqueantes dentro do kernel nem continuação de pilha (as syscalls `SLEEP`/`YIELD` só marcam estado e voltam ao despacho).
 
 ### 2.5 Uma única syscall (`sys_ipc`) + `mepc += 4`
 
@@ -192,12 +194,13 @@ A task 2 (app) não tem MMIO nenhum — não teria como tocar hardware mesmo que
 
 ## 3. Fronteiras rígidas de separação
 
-1. **Camada de portabilidade (`src/arch/mod.rs`)** — `trait Architecture` mínima:
-   `init_cpu()`, `context_switch_to(tcb) -> !`, `set_ipc_block_owner(id, owner)`,
-   `ack_and_mask_irq(irq)`, `wait_for_interrupt()`, `pending_irq()`, `shutdown()`.
-2. **Todo `asm!`/CSR confinado em `src/arch/riscv32.rs`** — `src/kernel/` é Rust puro
-   agnóstico de arquitetura (zero `asm!`); o único contato com hardware é via trait e via
-   `Tcb.arch` (o PMP pré-assado). Um port para Cortex-M implementa o mesmo trait com MPU.
+1. **Arquitetura (`crates/arch/src/lib.rs`)** — `trait Architecture`: `init_cpu`,
+   `context_switch_to`, `set_ipc_block_owner(tcbs, id, owner)`, `wait_for_interrupt`
+   e `pending_irq`. A `trait Platform` em `crates/platform` fornece relógio,
+   reconhecimento de IRQ e `shutdown`.
+2. **Backend RISC-V (`crates/arch-riscv`)** — contém o `asm!` de CPU. O kernel
+   não contém `asm!`, mas seleciona concretamente `Riscv32` e `QemuVirt`; um port
+   para outra arquitetura exige adaptar essa seleção.
 3. **Fault handler separado** — `handle_task_fault(task_id, cause, tval)` limpa o bit da tarefa
    no `ready_bitmap`, marca `TaskState::Faulted`, libera os blocos zero-copy dela, acorda quem
    esperava reply dela com `ST_DEAD` e volta ao escalonador. O dump (`mcause`, `mtval`) vai
@@ -214,11 +217,14 @@ coxinhaos/
 ├── memory.x              # mapa QEMU virt @0x80000000: kernel, .task_timer, .task_uart,
 │                         # .task_app, .ipc_pool (ASSERTs de link-time contra drift)
 ├── rust-toolchain.toml   # channel stable + target + llvm-tools
-├── src/
-│   ├── arch/mod.rs       # TrapFrame, ArchPmpConfig (const fn NAPOT), trait Architecture
-│   ├── arch/riscv32.rs   # _trap_vector, _arch_switch_to, PMP/mret/wfi (todo o asm + CSRs)
-│   ├── kernel/mod.rs     # TCB_TABLE[16], PRIO/READY[16]/LEVELS/CURSOR, sys_ipc, fault handler
-│   └── main.rs           # boot estático + 5 tarefas U-mode (timer/UART/app/test/supervisor) + console
+├── crates/
+│   ├── arch/             # TrapFrame, ArchPmpConfig (const fn NAPOT), trait Architecture, constantes ABI
+│   ├── arch-riscv/       # _trap_vector, _arch_switch_to, PMP/mret/wfi (todo o asm + CSRs)
+│   ├── kernel/           # TCB_TABLE[16], PRIO/READY[16]/LEVELS/CURSOR, sys_ipc, fault handler
+│   ├── platform/         # trait Platform (relógio, timer, ack de IRQ, shutdown)
+│   ├── platform-qemu/    # backend QEMU virt (CLINT, sifive_test)
+│   └── console/          # console do kernel (UART0 polled, fault, preempção)
+├── src/main.rs           # boot estático + 5 tarefas U-mode de boot + shell em runtime + `panic_handler`
 └── docs/
     ├── ARQUITETURA.md    # diagramas de tempo, mapa de memória e decisões de projeto
     └── saida_esperada.txt # saída de referência do QEMU (verificada no CI manual)
@@ -334,8 +340,8 @@ despacho.
 
 ### 6.7 O que é de propósito *não* feito (minimalismo)
 
-* Sem round-robin/quantum: prioridade estática por ID (0 vence sempre).
-* Caixa de entrada de **1 slot** por tarefa (o último `SEND` pendente sobrescreve; caixa cheia → `ST_BUSY`).
+* Sem quantum: rotação (round-robin) só entre tarefas de mesma prioridade, com o cursor avançando a cada decisão do escalonador; o nível mais alto (menor número) vence sempre.
+* Caixa de entrada de **1 slot** por tarefa (caixa cheia → `ST_BUSY` e nada é transferido).
 * Sem SMP: `TCB_TABLE` e `READY` são globais; o desenho do `_trap_vector` já isola a pilha por
   core via `_kernel_stack_top` (trocável por um array indexado por `mhartid`).
 * Preempção só por IRQ de hardware (temporizador/PLIC), gerenciada pelo kernel em M-mode via
@@ -348,7 +354,7 @@ despacho.
 
 ### 6.8 Port para ARM Cortex-M / ESP32 / RP2350
 
-O núcleo inteiro fala com `trait Architecture`. Um port Cortex-M implementa:
+Um port Cortex-M precisaria adaptar o backend e a seleção concreta no kernel. Por exemplo:
 
 * `init_cpu`: `VTOR`, `PendSV`, `SysTick` desligado, `MPU_CTRL/MPU_RNR/MPU_RBAR/MPU_RASR`;
 * `context_switch_to`: restaura `r0-r12, lr, pc, xpsr` do `TrapFrame` e faz `bx lr` com
@@ -356,13 +362,13 @@ O núcleo inteiro fala com `trait Architecture`. Um port Cortex-M implementa:
 * `set_ipc_block_owner`: reescreve o RASR com `SRD`/região de 256 B (const-baked igual ao NAPOT);
 * `ack_and_mask_irq`: `NVIC_ICER`/`ICPR`; `wait_for_interrupt`: `wfi`/`wfe`.
 
-O `src/kernel/` não muda uma linha (a struct `ArchPmpConfig` vira `ArchMpuConfig` no
-`arch/mod.rs` do port).
+A interface e as estruturas de proteção precisariam ser adaptadas ao novo alvo.
 
 ---
 
 ## 6.9 Errata da 1ª revisão (v0.2) — os 17 achados A1–B6, todos tratados
 
+> **Medições históricas.** Números desta seção (ex.: `20 user_ecall` no N1, 22 traps) foram medidos na v0.3 e **não** valem hoje; `WAIT_IRQ`, `grant_irq` e `IRQ_MASK` citados aqui saíram na fatia 5. Valores atuais e comparação v0.3 × atual: `docs/STATUS.md`, seção *Medições: v0.3 × atual*.
 Uma revisão estática apontou 17 defeitos (4 altos, 7 médios, 6 baixos) e 7 lacunas arquiteturais.
 Todos os **defeitos** foram corrigidos na v0.2 (a 2ª rodada, N1–N7, está em §6.10); as lacunas de escopo (modelo de IPC híbrido,
 escalonador sem quantum, ausência de supervisor de reinício, portabilidade só no papel) seguem
@@ -401,6 +407,7 @@ arquitetura via parâmetro); plataforma exige ≥8 entradas PMP, U-mode, timebas
 
 ## 6.10 Segunda rodada de revisão (v0.3) — achados N1–N7
 
+> **Medições históricas.** Números desta seção (ex.: `20 user_ecall` no N1, 22 traps) foram medidos na v0.3 e **não** valem hoje; `WAIT_IRQ`, `grant_irq` e `IRQ_MASK` citados aqui saíram na fatia 5. Valores atuais e comparação v0.3 × atual: `docs/STATUS.md`, seção *Medições: v0.3 × atual*.
 A revisão do código v0.2 apontou 17 achados da primeira rodada como corretos e trouxe
 **7 novos** (N1–N7). O que foi feito em cada um:
 
@@ -429,7 +436,12 @@ texto `FALHA` no stdout (quem decide é o diff contra `saida_esperada.txt`).
 
 ---
 
-## 7. Roteiro de teste manual (o que foi verificado neste repositório)
+## 7. Roteiro de teste manual
+
+Os itens abaixo reúnem verificações de versões anteriores e da demo atual; os
+marcados como v0.3 são históricos. O CI do commit testado é a fonte para os
+resultados atuais. O teste `wait_irq(39)` deixou de se aplicar após a remoção
+da syscall.
 
 | # | Verificação | Resultado |
 |---|---|---|
@@ -444,7 +456,7 @@ texto `FALHA` no stdout (quem decide é o diff contra `saida_esperada.txt`).
 | 9 | **A3**: `shutdown(false)` → QEMU sai com código 1 (CI detecta pânico) | ✅ |
 | 10 | **A4**: revogar `APP→TIMER` → app recebe `ST_DENIED` (não bloqueia, não há fallback) | ✅ |
 | 11 | **M7 (v0.3)**: cenário de deadlock → linha `DEADLOCK ...` + QEMU exit 1; demo normal exit 0 | ✅ |
-| 12 | **N4/N7 (v0.3)**: `wait_irq(39)` → `ST_BAD`; `flags==0` → `ST_BAD` | ✅ |
+| 12 | **N7 (v0.3)**: `flags==0` → `ST_BAD` (a N4, `wait_irq(39)`, saiu com a `WAIT_IRQ` na fatia 5) | ✅ |
 | 13 | **N2 (v0.3)**: `--no-default-features` sem `trace` → build limpo, exit 0, saída sem `PREEMPT` | ✅ |
 | 14 | **N1 (v0.3)**: watchdog só imprime quando a sonda devolve `ST_DEAD` (task 2 faulted), não por `kind` | ✅ |
 

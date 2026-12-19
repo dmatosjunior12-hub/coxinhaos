@@ -27,7 +27,7 @@ Consequências diretas:
 
 | O que | Onde pode viver | Pode tocar MMIO? |
 |---|---|---|
-| Kernel + arquitetura | `crates/kernel/`, `crates/arch/` (hoje `src/kernel`, `src/arch`) | **Não** — kernel não tem janela PMP de MMIO em U-mode |
+| Kernel + arquitetura | `crates/kernel/`, `crates/arch/`, `crates/arch-riscv/` | **Sim, em M-mode** — o kernel acessa o CLINT; tarefas U-mode só acessam o MMIO explicitamente concedido pelo PMP |
 | Cola IPC de cada servidor | `crates/servers/*` | **Não** |
 | Peça externa de cada servidor | `crates/extra/*` | **Não** |
 | `hal-peripherals` | `crates/servers/hal-peripherals` | **Sim** — único com janela PMP de dispositivo concedida |
@@ -144,7 +144,7 @@ build no **Estágio 7**.
 3. **Posse de bloco.** Um servidor que recebe um bloco zero-copy (`a5`) é o dono até
    devolvê-lo no ack/`RECV`. Nunca repasse um bloco que não possui → `ST_BAD`.
 4. **Capacidades estáticas.** Antes de um servidor enviar para outro, precisa existir
-   `grant_send(origem, destino)` (e `grant_irq` para quem espera IRQ), caso contrário
+   `grant_send(origem, destino)`, caso contrário
    `ST_DENIED` sem efeito colateral.
 5. **Estágio 7 é opt-in.** `net` e `store-client` são compilados somente no Estágio 7;
    não referencie símbolos deles nos servidores de base.

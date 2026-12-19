@@ -45,7 +45,7 @@ Propriedades centrais:
 | Isolamento kernel↔tarefa | nenhuma entrada PMP cobre `0x80000000..0x80010000` em U-mode |
 | Escalonamento O(1) | `LEVELS.trailing_zeros()` (nível mais alto) + cursor round-robin entre iguais |
 | Kernel sem pilha por tarefa | TrapFrame vive no TCB; pilha única `KERNEL_STACK` 4 KiB |
-| Kernel sem bloqueio interno | `Op` de 1 byte no TCB (continuação stackless) |
+| Kernel sem bloqueio interno | `Op` no TCB (continuação stackless) |
 | Tickless | sem tick, sem contador: `wfi` no M-mode até `mip & mie != 0`; o relógio é do kernel — `mtimecmp` é armado só no menor prazo da fila de 8 sleeps (`SYS_CLOCK`/`SYS_SLEEP`) |
 | Zero-copy IPC | 16 blocos NAPOT de 256 B; posse PMP move com o `SEND` |
 | Recuperação de falhas | `handle_task_fault`: mata só a tarefa, libera recursos, segue |
@@ -111,7 +111,7 @@ escritas em `pmpaddr0..7`/`pmpcfg0..1` a cada `context_switch_to`.
 ```
 offset 0     tf: TrapFrame            regs[0..32] (4*i) + pc (128)         132 B
 offset 132   arch: ArchPmpConfig      addr[8] (132..160) + cfg[2] (164,168) 40 B
-offset 172   op: Op                   1 B tag (+1 B payload)  → RecvReply(u8)|Sleep(u8)
+offset 172   op: Op continuação → RecvReply(u8)|Sleep(u8)
 offset 174   state: State             Ready | Blocked | Faulted
 offset 175   mbox_valid, mbox_from, mbox_block ... mbox[4]
 ```
@@ -238,7 +238,7 @@ Regras:
 
 * `READY` bit = tarefa executável (running ∈ READY).
 * Bloquear = `bit→0` + gravar `Op`. Acordar = `bit→1` + `Op→None`.
-* `Faulted` é terminal; o slot do TCB pode ser reutilizado por um `spawn` futuro.
+* `Faulted` é terminal; o slot só é reciclado por `CREATE` se estiver `Free` ou `Dead`; `Faulted` fica de fora.
 * Direct Process Switch não mexe no estado do remetente além do `RecvReply` natural:
   o destino completo é selecionado via `context_switch_to` sem passar pelo bitmap.
 
